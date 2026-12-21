@@ -97,13 +97,11 @@ public:
         if (scheduler_ != nullptr) {
             ggml_backend_sched_free(scheduler_);
         }
-        if (cpu_backend_ != nullptr) {
-            ggml_backend_free(cpu_backend_);
-        }
+        engine::core::free_backend(cpu_backend_);
     }
 
     ggml_status compute(ggml_cgraph * graph) const {
-        const ggml_status status = ggml_backend_sched_graph_compute(scheduler_, graph);
+        const ggml_status status = engine::core::compute_backend_sched_graph(scheduler_, graph);
         ggml_backend_sched_synchronize(scheduler_);
         return status;
     }
@@ -2731,7 +2729,7 @@ private:
 
 }  // namespace
 
-LiveAvatarVideoResult generate_liveavatar_blockwise(
+engine::video::RgbVideoBuffer generate_liveavatar_blockwise(
     LiveAvatarPipelineState & state,
     engine::core::ExecutionContext & execution,
     const std::shared_ptr<const LiveAvatarAssets> & assets,
@@ -2918,7 +2916,7 @@ LiveAvatarVideoResult generate_liveavatar_blockwise(
             if (stream_chunk_count == 0) {
                 stream_first_chunk_ms = engine::debug::elapsed_ms(total_start);
             }
-            LiveAvatarVideoResult chunk;
+            engine::video::RgbVideoBuffer chunk;
             chunk.width = request.width;
             chunk.height = request.height;
             chunk.frames = frames;
@@ -3440,7 +3438,7 @@ LiveAvatarVideoResult generate_liveavatar_blockwise(
 
     engine::debug::timing_log_scalar("liveavatar.denoiser_graph_run_ms", denoiser_graph_run_ms);
     engine::debug::timing_log_scalar("liveavatar.denoise_ms", engine::debug::elapsed_ms(denoise_start));
-    LiveAvatarVideoResult result;
+    engine::video::RgbVideoBuffer result;
     result.width = request.width;
     result.height = request.height;
     result.frames = generated_frames;

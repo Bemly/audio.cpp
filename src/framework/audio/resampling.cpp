@@ -388,6 +388,49 @@ public:
 
 StreamingSoxrResampler::StreamingSoxrResampler(int source, int target) : impl_(std::make_unique<Impl>(source, target)) {}
 StreamingSoxrResampler::~StreamingSoxrResampler() = default;
+StreamingLinearResampler::StreamingLinearResampler(int source_rate, int target_rate) {
+    if (source_rate <= 0 || target_rate <= 0) {
+        throw std::runtime_error("linear mono resampling requires positive sample rates");
+    }
+    passthrough_ = source_rate == target_rate;
+    scale_ = static_cast<double>(target_rate) / static_cast<double>(source_rate);
+}
+
+std::vector<float> StreamingLinearResampler::process(const std::vector<float> & samples, bool final) {
+    if (passthrough_) {
+        return samples;
+    }
+    pending_.insert(pending_.end(), samples.begin(), samples.end());
+    received_ += static_cast<int64_t>(samples.size());
+    std::vector<float> output;
+    // Same arithmetic as resample_mono_linear; at the end the right neighbour clamps to the last sample. The one-shot
+    // resampler makes round(length * scale) samples; before the end only the samples that every longer input also has
+    // (round(received * scale)) may go out, or a sample past the final count could be emitted early.
+    const int64_t total = static_cast<int64_t>(std::llround(static_cast<double>(received_) * scale_));
+    for (;; ++produced_) {
+        if (produced_ >= total) {
+            break;
+        }
+        const double src_pos = static_cast<double>(produced_) / scale_;
+        const int64_t left = static_cast<int64_t>(std::floor(src_pos));
+        int64_t right = left + 1;
+        if (!final && right >= received_) {
+            break;
+        }
+        right = std::min(right, received_ - 1);
+        const float frac = static_cast<float>(src_pos - static_cast<double>(left));
+        output.push_back(pending_[static_cast<size_t>(left - pending_offset_)] * (1.0F - frac) +
+                         pending_[static_cast<size_t>(right - pending_offset_)] * frac);
+    }
+    const int64_t keep_from = std::min(received_,
+        static_cast<int64_t>(std::floor(static_cast<double>(produced_) / scale_)));
+    if (keep_from > pending_offset_) {
+        pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(keep_from - pending_offset_));
+        pending_offset_ = keep_from;
+    }
+    return output;
+}
+
 std::vector<float> StreamingSoxrResampler::process(const std::vector<float> & samples, bool final) {
     if (impl_->finished) throw std::runtime_error("streaming resampler is already finalized");
     if (impl_->passthrough) { impl_->finished = final; return samples; }
@@ -609,7 +652,13 @@ std::vector<float> resample_mono_torchaudio_sinc_hann(
             const int64_t input_start = start - kernel.width + phase_active_begin;
             if (input_start >= 0 && input_start + active_size <= input_length) {
                 const auto * samples = mono_samples.data() + input_start;
-                if (options.accumulation == TorchaudioSincHannAccumulation::Float32) {
+                if (options.accumulation == TorchaudioSincHannAccumulation::Float32Fma) {
+                    float sum = 0.0F;
+                    for (int64_t k = 0; k < active_size; ++k) {
+                        sum = std::fma(samples[k], static_cast<float>(values[k]), sum);
+                    }
+                    out[static_cast<size_t>(out_index)] = sum;
+                } else if (options.accumulation == TorchaudioSincHannAccumulation::Float32) {
                     float sum = 0.0F;
                     for (int64_t k = 0; k < active_size; ++k) {
                         sum += samples[k] * static_cast<float>(values[k]);
@@ -624,7 +673,7 @@ std::vector<float> resample_mono_torchaudio_sinc_hann(
                 }
                 continue;
             }
-            if (options.accumulation == TorchaudioSincHannAccumulation::Float32) {
+            if (options.accumulation != TorchaudioSincHannAccumulation::Float64) {
                 float sum = 0.0F;
                 for (int64_t k = 0; k < active_size; ++k) {
                     const int64_t input_index = input_start + k;
@@ -632,7 +681,9 @@ std::vector<float> resample_mono_torchaudio_sinc_hann(
                         input_index >= 0 && input_index < input_length
                             ? mono_samples[static_cast<size_t>(input_index)]
                             : 0.0F;
-                    sum += sample * static_cast<float>(values[k]);
+                    const float weight = static_cast<float>(values[k]);
+                    sum = options.accumulation == TorchaudioSincHannAccumulation::Float32Fma
+                        ? std::fma(sample, weight, sum) : sum + sample * weight;
                 }
                 out[static_cast<size_t>(out_index)] = sum;
             } else {

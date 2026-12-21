@@ -1,4 +1,6 @@
 #include "engine/models/qwen3_forced_aligner/nagisa_segmenter.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
 
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/backend_weight_store.h"
@@ -13,7 +15,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -78,29 +79,11 @@ struct NagisaSegmenter::Impl {
         // Nagisa: rstrip, NFKC, Turkish capital I replacement, then ASCII-space
         // to ideographic-space replacement. Preserve normalized case in words;
         // only the feature lookup uses lowercase characters.
-        std::vector<int32_t> original;
-        for (size_t offset = 0; offset < text.size();) {
-            int32_t cp = 0;
-            const auto n = utf8proc_iterate(reinterpret_cast<const uint8_t *>(text.data() + offset), text.size() - offset, &cp);
-            if (n <= 0) throw std::runtime_error("Nagisa input contains invalid UTF-8");
-            original.push_back(cp);
-            offset += static_cast<size_t>(n);
-        }
-        while (!original.empty()) {
-            const auto c = original.back();
-            const auto category = utf8proc_category(c);
-            if (category != UTF8PROC_CATEGORY_ZS && category != UTF8PROC_CATEGORY_ZL && category != UTF8PROC_CATEGORY_ZP && c != 0x85 && !(c >= 9 && c <= 13) && !(c >= 0x1c && c <= 0x1f)) break;
-            original.pop_back();
-        }
-        std::string stripped;
+        namespace prep = engine::text::normalization;
+        static const prep::PreparationOptions rstrip{prep::UnicodeForm::Preserve, prep::Whitespace::TrimEnd};
+        const auto stripped = prep::prepare_text(text, rstrip);
+        const auto normalized_text = prep::normalize_unicode(stripped, prep::UnicodeForm::NFKC);
         uint8_t encoded[4];
-        for (auto cp : original) {
-            const auto n = utf8proc_encode_char(cp, encoded);
-            stripped.append(reinterpret_cast<char *>(encoded), n);
-        }
-        std::unique_ptr<uint8_t, decltype(&std::free)> normalized(utf8proc_NFKC(reinterpret_cast<const uint8_t *>(stripped.c_str())), &std::free);
-        if (!normalized) throw std::runtime_error("Nagisa NFKC normalization failed");
-        const std::string normalized_text(reinterpret_cast<char *>(normalized.get()));
         std::vector<std::string> surface, lower;
         std::vector<int64_t> types;
         for (size_t offset = 0; offset < normalized_text.size();) {
@@ -115,7 +98,7 @@ struct NagisaSegmenter::Impl {
             cp = utf8proc_tolower(cp);
             size = utf8proc_encode_char(cp, encoded);
             lower.emplace_back(reinterpret_cast<char *>(encoded), size);
-            types.push_back(cp >= 0x3040 && cp <= 0x309f ? 0 : cp >= 0x30a1 && cp <= 0x30fa ? 1 : cp >= 0x4e00 && cp <= 0x9fa5 ? 2 : cp >= 'a' && cp <= 'z' ? 3 : cp >= '0' && cp <= '9' ? 4 : 5);
+            types.push_back(text::hiragana_block.contains(cp) ? 0 : cp >= 0x30a1 && cp <= 0x30fa ? 1 : cp >= 0x4e00 && cp <= 0x9fa5 ? 2 : text::ascii_lower.contains(cp) ? 3 : text::is_ascii_digit(cp) ? 4 : 5);
         }
         const int64_t length = static_cast<int64_t>(surface.size());
         if (length == 0) return {};
@@ -165,7 +148,9 @@ struct NagisaSegmenter::Impl {
             input = ggml_new_tensor_2d(ctx.ggml, GGML_TYPE_F32, input_width, length);
             ggml_set_input(input);
             const auto x = core::wrap_tensor(input, core::TensorShape::from_dims({length, input_width}), GGML_TYPE_F32);
-            const auto h = modules::BidirectionalLSTMModule({input_width, hidden}).build(ctx, x, zero, zero, zero, zero, lstm);
+            modules::LSTMSequenceConfig recurrent{input_width, hidden};
+            recurrent.assembly = modules::LSTMSequenceAssembly::DirectWrite;
+            const auto h = modules::BidirectionalLSTMModule(recurrent).build(ctx, x, zero, zero, zero, zero, lstm);
             output = modules::LinearModule({2 * hidden, 6, true}).build(ctx, h.sequence, projection).tensor;
             ggml_set_output(output);
             ggml_build_forward_expand(graph->graph(), output);

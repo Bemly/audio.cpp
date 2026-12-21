@@ -438,7 +438,8 @@ extern "C" {
         GGML_TYPE_I8_S    = 42,
         GGML_TYPE_I2_S    = 43,
         GGML_TYPE_TQ2_1   = 44, // ternary, independent scales per 128 weights
-        GGML_TYPE_COUNT   = 45,
+        GGML_TYPE_FP8_E4M3 = 45, // FP8 E4M3 with one F32 scale per 128 weights
+        GGML_TYPE_COUNT   = 46,
     };
 
     // precision
@@ -459,6 +460,7 @@ extern "C" {
         GGML_MUL_MAT_LOWERING_CUDA_TILE_F16_ACCUM_OUTPUT = 3,
         GGML_MUL_MAT_LOWERING_VULKAN_F32_INPUTS           = 4,
         GGML_MUL_MAT_LOWERING_METAL_F32_INPUTS            = 5,
+        GGML_MUL_MAT_LOWERING_VULKAN_Q4_0_F32_INPUTS      = 6,
     };
 
     // model file types
@@ -2434,16 +2436,24 @@ extern "C" {
             int                   d0,  // dilation dimension 0
             int                   d1); // dilation dimension 1
 
+    // Explicit CUDA implicit GEMM with F16 weights, F16 input rounding and F32 accumulation.
+    GGML_API void ggml_conv_2d_direct_set_cuda_implicit(struct ggml_tensor * tensor);
     GGML_API void ggml_conv_2d_direct_set_cudnn(struct ggml_tensor * tensor);
     GGML_API void ggml_conv_2d_direct_set_cudnn_bias(struct ggml_tensor * tensor, struct ggml_tensor * bias);
 
-    // Explicit F32 Metal MMA lowering, IC divisible by 32. Adds channel-fast
-    // packed inputs as allocator-visible sources; other backends retain W/X.
+    // Explicit Metal MMA lowering: F32 input, F16/F32 weights, IC divisible by 32.
+    // Allocator-visible channel-fast packs use F16 for F16 weights; accumulation
+    // and output stay F32. Other backends retain the original W/X.
     GGML_API void ggml_conv_2d_direct_set_metal_implicit(struct ggml_context * ctx, struct ggml_tensor * tensor);
+
+    // CUDA implicit GEMM, F16 weights and F32 activations. No cuDNN dependency.
+    GGML_API void ggml_conv_3d_direct_set_cuda_implicit(struct ggml_tensor * tensor);
+    // Metal implicit GEMM, F16 weights/input rounding and F32 accumulation.
+    GGML_API void ggml_conv_3d_direct_set_metal_implicit(struct ggml_tensor * tensor);
 
     // Explicit CUDA-only F16/F32 input, F16 weight, F16/F32 output lowering. Requires
     // GGML_CUDA_CUDNN_CONV3D; unmarked direct Conv3D retains its existing semantics.
-    // op_params[12] is reserved for this lowering (0 = default, 1 = cuDNN).
+    // op_params[12]: 0 = default, 1 = cuDNN, 2 = CUDA implicit GEMM, 3 = Metal implicit GEMM.
     // src[2] optionally supplies contiguous F32 channel bias; op_params[13]
     // optionally rounds the F32 sum to BF16, retaining F32 output storage.
     // Convolution accumulates in F32 and returns F16 before the optional F32 bias.
@@ -2849,6 +2859,16 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    enum ggml_flash_attn_ext_lowering {
+        GGML_FLASH_ATTN_EXT_LOWERING_DEFAULT = 0,
+        // Request a 128x128 CUDA MMA tile for supported head-64 self attention with F16 keys and values.
+        GGML_FLASH_ATTN_EXT_LOWERING_CUDA_TILE_128 = 1,
+    };
+
+    GGML_API void ggml_flash_attn_ext_set_lowering(
+            struct ggml_tensor * a,
+            enum ggml_flash_attn_ext_lowering lowering);
 
     GGML_API void ggml_flash_attn_ext_set_prec(
             struct ggml_tensor * a,

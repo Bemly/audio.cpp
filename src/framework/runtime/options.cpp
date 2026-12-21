@@ -98,6 +98,8 @@ std::string tensor_storage_type_name(assets::TensorStorageType storage_type) {
         return "i8";
     case assets::TensorStorageType::TQ2_1:
         return "tq2_1";
+    case assets::TensorStorageType::FP8_E4M3:
+        return "fp8_e4m3";
     case assets::TensorStorageType::Q4_0:
         return "q4_0";
     case assets::TensorStorageType::Q4_1:
@@ -320,6 +322,16 @@ bool parse_bool_option(const std::string & value, std::string_view key) {
         return false;
     }
     throw InvalidRequestError(std::string(key) + " must be true/false, yes/no, on/off, or 1/0");
+}
+
+MemorySaverLevel parse_memory_saver_level(std::string_view value) {
+    if (value == "off" || value == "0" || value == "false" || value == "no")
+        return MemorySaverLevel::Off;
+    if (value == "balanced" || value == "1" || value == "true" || value == "yes" || value == "on")
+        return MemorySaverLevel::Balanced;
+    if (value == "aggressive" || value == "2")
+        return MemorySaverLevel::Aggressive;
+    throw InvalidRequestError("mem_saver must be off (0), balanced (1) or aggressive (2)");
 }
 
 std::optional<int> parse_int_option(

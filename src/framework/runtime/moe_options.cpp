@@ -60,6 +60,13 @@ moe::EngineConfig resolve_moe_options(
         policy.pin_host_weights = parse_bool_option(*value, "moe_pin_experts");
     const auto cache = alias("moe_expert_cache_size", "expert_cache_size");
     policy.cache_slots = parse_positive_i64_option(options, {"moe_expert_cache_size", cache}, policy.cache_slots);
+    if (const auto slots = parse_i64_option(options, {"moe_host_expert_cache_size"}))
+        policy.host_cache_slots = *slots;
+    if (policy.host_cache_slots < 0 || (policy.host_cache_slots &&
+        (policy.residency != moe::Residency::Staged || policy.pin_host_weights)))
+        throw std::invalid_argument("moe_host_expert_cache_size must be nonnegative and requires unpinned staged experts when enabled");
+    if (const auto value = find_option(options, {"moe_overlap_prefill"}))
+        policy.overlap_prefill = parse_bool_option(*value, "moe_overlap_prefill");
     const auto readers = alias("moe_disk_expert_read_threads", "disk_expert_read_threads");
     policy.read_threads = parse_positive_i64_option(options,
         {"moe_disk_expert_read_threads", readers}, policy.read_threads);
@@ -71,6 +78,9 @@ moe::EngineConfig resolve_moe_options(
         policy.cpu_layers.resize(static_cast<size_t>(*value));
         for (size_t i = 0; i < policy.cpu_layers.size(); ++i) policy.cpu_layers[i] = i;
     }
+    const auto mapped = alias("moe_cpu_expert_mmap", "cpu_expert_mmap");
+    if (const auto value = find_option(options, {"moe_cpu_expert_mmap", mapped}))
+        policy.map_cpu_experts = parse_bool_option(*value, "moe_cpu_expert_mmap");
     const auto explicit_policies = resolve_moe_policies(options);
     if (options.count("moe_policy") || options.count("moe_cpu_share") || std::any_of(options.begin(), options.end(), [](const auto & item) {
         return item.first.rfind("moe_policy_params.", 0) == 0;

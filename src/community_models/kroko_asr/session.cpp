@@ -1,4 +1,6 @@
 #include "engine/community_models/kroko_asr/session.h"
+#include "engine/framework/io/text.h"
+#include "engine/framework/text/language.h"
 
 #include "engine/community_models/kroko_asr/frontend.h"
 #include "engine/framework/audio/conversion.h"
@@ -43,53 +45,13 @@ std::shared_ptr<const engine::model_spec::ModelContract> require_contract(
     return contract;
 }
 
-std::string normalized_language(std::string value) {
-    const size_t separator = value.find_first_of("-_");
-    if (separator != std::string::npos) {
-        value.resize(separator);
-    }
-    std::string result = value;
-    std::transform(
-        result.begin(),
-        result.end(),
-        result.begin(),
-        [](unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-    if (result == "iw") {
-        return "he";
-    }
-    if (result == "eng") {
-        return "en";
-    }
-    if (result == "deu" || result == "ger") {
-        return "de";
-    }
-    if (result == "spa") {
-        return "es";
-    }
-    if (result == "fra" || result == "fre") {
-        return "fr";
-    }
-    if (result == "ita") {
-        return "it";
-    }
-    if (result == "heb") {
-        return "he";
-    }
-    if (result == "nld" || result == "dut") {
-        return "nl";
-    }
-    if (result == "por") {
-        return "pt";
-    }
-    if (result == "swe") {
-        return "sv";
-    }
-    if (result == "tur") {
-        return "tr";
-    }
-    return result;
+std::string normalized_language(std::string_view value) {
+    static const auto aliases = text::LanguageMap::exact({
+        {"en", "en", {"eng"}}, {"de", "de", {"deu", "ger"}}, {"es", "es", {"spa"}},
+        {"fr", "fr", {"fra", "fre"}}, {"it", "it", {"ita"}}, {"he", "he", {"iw", "heb"}},
+        {"nl", "nl", {"nld", "dut"}}, {"pt", "pt", {"por"}}, {"sv", "sv", {"swe"}}, {"tr", "tr", {"tur"}}});
+    const auto key = io::lowercase_ascii(text::base_language(value));
+    return std::string(aliases.find(key).value_or(key));
 }
 
 bool starts_word(const std::string & piece) {
@@ -105,6 +67,24 @@ int64_t normalized_audio_samples(const runtime::AudioBuffer & audio) {
         static_cast<double>(audio.channels);
     return static_cast<int64_t>(std::llround(
         frames * 16000.0 / static_cast<double>(audio.sample_rate)));
+}
+
+// Spans are computed in 16 kHz samples; callers get them in samples of the
+// audio they passed, the clock other ASR families report and the server
+// labels with the input's sample_rate.
+runtime::TimeSpan input_span(
+    runtime::TimeSpan span,
+    int input_sample_rate) {
+    if (input_sample_rate <= 0 || input_sample_rate == 16000) {
+        return span;
+    }
+    const double scale =
+        static_cast<double>(input_sample_rate) / 16000.0;
+    span.start_sample = static_cast<int64_t>(std::llround(
+        static_cast<double>(span.start_sample) * scale));
+    span.end_sample = static_cast<int64_t>(std::llround(
+        static_cast<double>(span.end_sample) * scale));
+    return span;
 }
 
 runtime::AudioBuffer with_tail_padding(
@@ -306,7 +286,7 @@ void KrokoASRSession::configure_request(
         decoder_options.method =
             KrokoDecodingMethod::ModifiedBeamSearch;
     } else {
-        throw std::runtime_error(
+        throw runtime::InvalidRequestError(
             "Kroko decoding_method must be greedy_search or modified_beam_search");
     }
     const int64_t max_active_paths =
@@ -315,7 +295,7 @@ void KrokoASRSession::configure_request(
             .value_or(4);
     if (max_active_paths < 1 ||
         max_active_paths > 64) {
-        throw std::runtime_error(
+        throw runtime::InvalidRequestError(
             "Kroko num_beams must be between 1 and 64");
     }
     decoder_options.max_active_paths =
@@ -511,7 +491,26 @@ runtime::TaskResult KrokoASRSession::make_result(
         language};
     result.word_timestamps = build_word_timestamps(
         tokenizer_, decoded, audio_samples);
-    result.speech_segments = endpoint_segments_;
+    for (auto & word : result.word_timestamps) {
+        word.span = input_span(word.span, input_sample_rate_);
+    }
+    result.speech_segments = input_segments();
+    return result;
+}
+
+runtime::SpeechSegment KrokoASRSession::input_segment(
+    runtime::SpeechSegment segment) const {
+    segment.span = input_span(segment.span, input_sample_rate_);
+    return segment;
+}
+
+std::vector<runtime::SpeechSegment>
+KrokoASRSession::input_segments() const {
+    std::vector<runtime::SpeechSegment> result;
+    result.reserve(endpoint_segments_.size());
+    for (const auto & segment : endpoint_segments_) {
+        result.push_back(input_segment(segment));
+    }
     return result;
 }
 
@@ -528,6 +527,7 @@ runtime::TaskResult KrokoASRSession::run(
     }
     const std::string language = request_language(request);
     configure_request(request);
+    input_sample_rate_ = request.audio_input->sample_rate;
     subsampling_.reset();
     zipformer_.reset();
     const auto start = Clock::now();
@@ -639,6 +639,7 @@ void KrokoASRSession::reset_stream_state() {
     streaming_peak_source_values_ = 0;
     streaming_source_sample_rate_ = 0;
     streaming_source_channels_ = 0;
+    input_sample_rate_ = 16000;
     streaming_received_audio_ = false;
     subsampling_.reset();
     zipformer_.reset();
@@ -658,6 +659,7 @@ void KrokoASRSession::append_streaming_chunk(
     if (streaming_source_sample_rate_ == 0) {
         streaming_source_sample_rate_ = chunk.sample_rate;
         streaming_source_channels_ = chunk.channels;
+        input_sample_rate_ = chunk.sample_rate;
     } else if (
         streaming_source_sample_rate_ != chunk.sample_rate ||
         streaming_source_channels_ != chunk.channels) {
@@ -861,9 +863,9 @@ void KrokoASRSession::process_streaming_audio(
                 activity.kind =
                     runtime::VoiceActivityEvent::Kind::
                         SpeechSegment;
+                activity.segment = input_segment(*segment);
                 activity.sample =
-                    segment->span.end_sample;
-                activity.segment = *segment;
+                    activity.segment->span.end_sample;
                 event.voice_activity.push_back(
                     std::move(activity));
             }
@@ -893,8 +895,8 @@ void KrokoASRSession::process_streaming_audio(
             activity.kind =
                 runtime::VoiceActivityEvent::Kind::
                     SpeechSegment;
-            activity.sample = segment->span.end_sample;
-            activity.segment = *segment;
+            activity.segment = input_segment(*segment);
+            activity.sample = activity.segment->span.end_sample;
             event.voice_activity.push_back(
                 std::move(activity));
         }
@@ -933,7 +935,7 @@ void KrokoASRSession::complete_stream(runtime::TaskResult & result) {
     flush_streaming_resampler();
     process_streaming_audio(true);
     result.text_output->language = streaming_language_;
-    result.speech_segments = endpoint_segments_;
+    result.speech_segments = input_segments();
     engine::debug::trace_log_scalar(
         "kroko_asr.streaming.encoder_chunks",
         streaming_encoder_chunks_);

@@ -7,12 +7,16 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace engine::models::fish_drama3 {
 
 using Drama3Frame = std::array<int32_t, 11>;
+
+inline constexpr int64_t kMaxLoraRank = 64;  // drama3-tower-qkv-o-v1
 
 struct Drama3TowerConfig {
     int64_t hidden_size = 2048;
@@ -28,6 +32,10 @@ struct Drama3TowerConfig {
     float norm_eps = 1e-6F;
     float rope_theta = 1e7F;
     float rotary_fraction = 0.25F;
+    std::filesystem::path lora;
+    std::filesystem::path lora_root;
+    int64_t lora_max_rank = kMaxLoraRank;
+    float lora_scale = 1.0F;
 };
 
 struct Drama3TowerOutput {
@@ -46,12 +54,16 @@ public:
     Drama3Tower(const Drama3Tower &) = delete;
     Drama3Tower & operator=(const Drama3Tower &) = delete;
 
+    void select_lora(const std::string & id);
     void reset();
     void release_prefill_graphs();
     void mix_backbone_embeddings(std::vector<float> & embeddings,
                                  const std::vector<Drama3Frame> & frames) const;
     std::vector<float> shared_input(const std::vector<Drama3Frame> & frames) const;
-    void prefill(const std::vector<float> & hidden, const std::vector<Drama3Frame> & frames);
+    void prefill(const std::vector<float> & hidden, const std::vector<Drama3Frame> & frames, int64_t prefix = 0);
+    size_t prefill_snapshot_bytes() const;
+    std::vector<std::byte> capture_prefill() const;
+    void restore_prefill(const std::vector<std::byte> & snapshot);
     Drama3TowerOutput run_layer(int64_t layer, const std::vector<float> & hidden,
                               const std::vector<int32_t> & codes,
                               const std::vector<float> & semantic_mask,

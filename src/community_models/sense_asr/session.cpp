@@ -1,6 +1,8 @@
 #include "engine/community_models/sense_asr/session.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/community_models/sense_asr/word_timestamps.h"
 
+#include "engine/framework/assets/bundled_assets.h"
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/debug/profiler.h"
@@ -213,23 +215,13 @@ SenseAsrDecodedTokens decode_ctc(const std::vector<float> &logits,
   return decoded;
 }
 
-bool ascii_word_boundary(const std::string &text, bool front) {
-  if (text.empty()) {
-    return false;
-  }
-  const unsigned char value =
-      static_cast<unsigned char>(front ? text.front() : text.back());
-  return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
-         (value >= 'a' && value <= 'z');
-}
-
 void append_chunk_text(std::string &merged, std::string chunk) {
   chunk = engine::io::trim_ascii_whitespace(std::move(chunk));
   if (chunk.empty()) {
     return;
   }
-  if (!merged.empty() && ascii_word_boundary(merged, false) &&
-      ascii_word_boundary(chunk, true)) {
+  if (!merged.empty() && text::is_ascii_alnum(merged.back()) &&
+      text::is_ascii_alnum(chunk.front())) {
     merged.push_back(' ');
   }
   merged += chunk;
@@ -273,8 +265,8 @@ void shift_words(std::vector<runtime::WordTimestamp> &words, int64_t offset) {
 }
 
 std::filesystem::path default_vad_model_path() {
-  return std::filesystem::path("assets") / "framework" / "models" /
-         "silero_vad";
+  return engine::assets::resolve_bundled_asset(
+      std::filesystem::path("assets") / "framework" / "models" / "silero_vad");
 }
 
 } // namespace
@@ -476,7 +468,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
     return {};
   }
   if (mode == engine::audio::AudioChunkMode::QuietEnergy) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice supports audio_chunk_mode=auto, fixed, or none");
   }
   const auto &audio = *request.audio_input;
@@ -487,7 +479,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
         engine::audio::parse_audio_chunk_seconds_override(request.options)
             .value_or(kDefaultChunkSeconds);
     if (!(seconds > 0.0F)) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "SenseVoice audio_chunk_duration_sec must be positive");
     }
     const auto vad_options = engine::audio::VadAudioChunkOptions{
@@ -500,7 +492,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
             std::llround(0.25 * static_cast<double>(audio.sample_rate))),
     };
     if (vad_options.max_chunk_samples <= 0) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "SenseVoice audio_chunk_duration_sec produced an empty chunk");
     }
     const auto spans =
@@ -516,19 +508,19 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
       engine::audio::parse_audio_chunk_seconds_override(request.options)
           .value_or(kDefaultChunkSeconds);
   if (!(seconds > 0.0F)) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec must be positive");
   }
   const double sample_count =
       static_cast<double>(seconds) * static_cast<double>(audio.sample_rate);
   if (sample_count >=
       static_cast<double>(std::numeric_limits<int64_t>::max())) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec is too large");
   }
   const int64_t samples = static_cast<int64_t>(std::llround(sample_count));
   if (samples <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec produced an empty chunk");
   }
   const auto chunks = engine::audio::plan_audio_chunks(

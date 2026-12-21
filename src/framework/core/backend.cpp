@@ -2,6 +2,7 @@
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/core/host_memory.h"
 #include "engine/framework/io/json.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +40,7 @@ struct BackendRegNames {
 };
 
 constexpr BackendRegNames k_backend_reg_names[] = {
+    {BackendType::Cpu,    "cpu",    {"CPU", nullptr, nullptr}},
     {BackendType::Cuda,   "cuda",   {"CUDA", "MUSA", nullptr}},
     {BackendType::Hip,    "hip",    {"ROCm", nullptr, nullptr}},
     {BackendType::Vulkan, "vulkan", {"Vulkan", nullptr, nullptr}},
@@ -80,6 +82,50 @@ std::string backend_option_for_reg(const char * reg_name) {
         }
     }
     return {};
+}
+
+std::optional<BackendType> backend_type_for_option(const std::string & option) {
+    if (option == "cpu") {
+        return BackendType::Cpu;
+    }
+    for (const BackendRegNames & entry : k_backend_reg_names) {
+        if (option == entry.option) {
+            return entry.type;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string trim_ascii(const std::string & value) {
+    size_t start = 0;
+    while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start])) != 0) {
+        ++start;
+    }
+    size_t end = value.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+        --end;
+    }
+    return value.substr(start, end - start);
+}
+
+std::string format_selectable_devices(const std::vector<BackendDeviceInfo> & devices) {
+    std::string out;
+    for (const auto & device : devices) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        const std::string & prefix = !device.backend_option.empty() ? device.backend_option : device.backend;
+        out += prefix + ":" + std::to_string(device.index);
+        const std::string & desc = !device.description.empty() ? device.description : device.name;
+        if (!device.device_name.empty() && !desc.empty() && desc != device.device_name) {
+            out += " (" + device.device_name + ": \"" + desc + "\")";
+        } else if (!device.device_name.empty()) {
+            out += " (" + device.device_name + ")";
+        } else if (!desc.empty()) {
+            out += " (\"" + desc + "\")";
+        }
+    }
+    return out.empty() ? "none" : out;
 }
 
 bool backend_handle_matches(ggml_backend_t backend, BackendType type) {
@@ -301,6 +347,159 @@ std::vector<BackendDeviceInfo> list_backend_devices(bool query_properties) {
     return devices;
 }
 
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter,
+    const std::vector<BackendDeviceInfo> & devices) {
+    const std::string trimmed = trim_ascii(query);
+    if (trimmed.empty()) {
+        throw std::runtime_error("device name must not be empty");
+    }
+    if (backend_filter.has_value() && *backend_filter == BackendType::BestAvailable) {
+        throw std::runtime_error("device name selection cannot be combined with backend 'best'");
+    }
+
+    std::vector<BackendDeviceInfo> selectable;
+    std::vector<BackendDeviceInfo> candidates;
+    for (const auto & device : devices) {
+        const auto type = backend_type_for_option(device.backend_option);
+        if (!type.has_value()) {
+            continue;
+        }
+        selectable.push_back(device);
+        if (!backend_filter.has_value() || *type == *backend_filter) {
+            candidates.push_back(device);
+        }
+    }
+
+    const std::string lower_query = engine::io::lowercase_ascii(trimmed);
+    const auto match_description = [](const BackendDeviceInfo & device) -> const std::string & {
+        return !device.description.empty() ? device.description : device.name;
+    };
+
+    // Tier 1: exact case-insensitive match on ggml device name (e.g. "CUDA0", "Vulkan1", "CPU").
+    std::vector<BackendDeviceInfo> matches;
+    for (const auto & device : candidates) {
+        if (!device.device_name.empty() && engine::io::lowercase_ascii(device.device_name) == lower_query) {
+            matches.push_back(device);
+        }
+    }
+    // Tier 2: exact case-insensitive match on description (prevents "RTX 4090" colliding with "RTX 4090 D").
+    if (matches.empty()) {
+        for (const auto & device : candidates) {
+            const std::string & desc = match_description(device);
+            if (!desc.empty() && engine::io::lowercase_ascii(desc) == lower_query) {
+                matches.push_back(device);
+            }
+        }
+    }
+    // Tier 3: case-insensitive substring match on description.
+    if (matches.empty()) {
+        for (const auto & device : candidates) {
+            const std::string & desc = match_description(device);
+            if (!desc.empty() && engine::io::lowercase_ascii(desc).find(lower_query) != std::string::npos) {
+                matches.push_back(device);
+            }
+        }
+    }
+
+    if (matches.size() == 1) {
+        const auto & matched = matches.front();
+        const auto type = backend_type_for_option(matched.backend_option);
+        return ResolvedBackendDevice{*type, matched.index, matched};
+    }
+
+    if (matches.size() > 1) {
+        std::string message = "device name \"" + trimmed + "\" is ambiguous";
+        if (backend_filter.has_value()) {
+            message += " for backend '" + std::string(backend_option_label(*backend_filter)) + "'";
+        }
+        message += "; matches: " + format_selectable_devices(matches);
+        if (!backend_filter.has_value()) {
+            const std::string example = matches.front().device_name.empty()
+                ? "CUDA0"
+                : matches.front().device_name;
+            message += " (specify --backend or an exact device name such as " + example + ")";
+        } else {
+            message += " (specify an exact device name or --device <index>)";
+        }
+        throw std::runtime_error(message);
+    }
+
+    std::string message = "no ";
+    if (backend_filter.has_value()) {
+        message += std::string(backend_option_label(*backend_filter)) + " ";
+    }
+    message += "device matches \"" + trimmed + "\" (available: " + format_selectable_devices(selectable) + ")";
+    throw std::runtime_error(message);
+}
+
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter) {
+    return resolve_backend_device(query, backend_filter, list_backend_devices(false));
+}
+
+const char * backend_option_label(BackendType type) noexcept {
+    if (type == BackendType::Cpu) {
+        return "cpu";
+    }
+    if (type == BackendType::BestAvailable) {
+        return "best";
+    }
+    for (const BackendRegNames & entry : k_backend_reg_names) {
+        if (entry.type == type) {
+            return entry.option;
+        }
+    }
+    return "unknown";
+}
+
+ResolvedBackendDevice resolve_best_backend_device(const std::vector<BackendDeviceInfo> & devices) {
+    for (const char * wanted_type : {"GPU", "IGPU", "CPU"}) {
+        for (const auto & device : devices) {
+            if (device.type == wanted_type) {
+                const BackendType resolved_type =
+                    backend_type_for_option(device.backend_option).value_or(BackendType::BestAvailable);
+                return ResolvedBackendDevice{resolved_type, device.index, device};
+            }
+        }
+    }
+    throw std::runtime_error("no selectable backend device available for 'best'");
+}
+
+ResolvedBackendDevice resolve_best_backend_device() {
+    return resolve_best_backend_device(list_backend_devices(false));
+}
+
+ResolvedBackendDevice resolve_effective_backend_device(
+    const BackendConfig & config,
+    const std::vector<BackendDeviceInfo> & devices) {
+    if (config.type == BackendType::BestAvailable) {
+        return resolve_best_backend_device(devices);
+    }
+    const int target_index =
+        (config.type == BackendType::Cpu && (config.impl.empty() || config.impl == "default"))
+            ? 0
+            : config.device;
+    for (const auto & device : devices) {
+        const auto type = backend_type_for_option(device.backend_option);
+        if (type.has_value() && *type == config.type && device.index == target_index) {
+            return ResolvedBackendDevice{config.type, device.index, device};
+        }
+    }
+    ResolvedBackendDevice fallback;
+    fallback.type = config.type;
+    fallback.device = target_index;
+    fallback.info.index = target_index;
+    fallback.info.backend_option = backend_option_label(config.type);
+    return fallback;
+}
+
+ResolvedBackendDevice resolve_effective_backend_device(const BackendConfig & config) {
+    return resolve_effective_backend_device(config, list_backend_devices(false));
+}
+
 void print_backend_devices(std::ostream & out) {
     const auto devices = list_backend_devices();
     out << "available_devices=" << devices.size() << "\n";
@@ -399,6 +598,13 @@ ggml_backend_t init_backend(const BackendConfig & config) {
         default:
             throw std::runtime_error("Unsupported backend type");
     }
+}
+
+void free_backend(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return;
+    }
+    ggml_backend_free(backend);
 }
 
 void set_backend_threads(ggml_backend_t backend, int threads) {
@@ -753,6 +959,32 @@ ggml_status compute_backend_graph(
     return plan != nullptr
         ? ggml_backend_graph_plan_compute(backend, plan)
         : ggml_backend_graph_compute(backend, graph);
+}
+
+ggml_status compute_backend_sched_graph(ggml_backend_sched_t sched, ggml_cgraph * graph) {
+    if (sched == nullptr || graph == nullptr) {
+        return GGML_STATUS_FAILED;
+    }
+    return ggml_backend_sched_graph_compute(sched, graph);
+}
+
+ggml_status compute_backend_graph_async(
+    ggml_backend_t backend,
+    ggml_cgraph * graph,
+    const char * label) {
+    if (backend == nullptr || graph == nullptr) {
+        return GGML_STATUS_FAILED;
+    }
+#ifndef NDEBUG
+    if (backend_graph_validation_enabled()) {
+        validate_backend_graph_supported(backend, graph, label);
+    } else {
+        (void)label;
+    }
+#else
+    (void)label;
+#endif
+    return ggml_backend_graph_compute_async(backend, graph);
 }
 
 void prepare_host_graph_plan(const ExecutionContext & execution_context, ggml_cgraph * graph, HostGraphPlan & plan) {

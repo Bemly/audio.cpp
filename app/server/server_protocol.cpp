@@ -1,4 +1,5 @@
 #include "server_protocol.h"
+#include "audiocpp_openapi.h"
 
 #include "speech_option_exceptions.h"
 #include "../cli/request.h"
@@ -15,6 +16,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -31,6 +33,23 @@ using minitts::app::base64_encode;
 using Clock = ServerClock;
 
 } // namespace
+
+Value parse_request_body(std::string_view text) {
+  try {
+    return engine::io::json::parse(text);
+  } catch (const std::runtime_error &error) {
+    throw engine::runtime::InvalidRequestError(
+        std::string("request body is not valid JSON: ") + error.what());
+  }
+}
+
+std::string require_request_model_id(const Value &body) {
+  try {
+    return engine::io::json::require_string(body, "model");
+  } catch (const std::runtime_error &error) {
+    throw engine::runtime::InvalidRequestError(error.what());
+  }
+}
 
 // Per-request override for the busy timeout. Absent means "use the model's
 // configured ceiling"; a value is clamped to that ceiling by
@@ -64,8 +83,8 @@ engine::runtime::TaskRequest apply_default_request_options(
   return request;
 }
 
-engine::runtime::TaskRequest
-build_speech_request(const Value &body, const SpeechRequestContext &context) {
+static engine::runtime::TaskRequest
+read_speech_request(const Value &body, const SpeechRequestContext &context) {
   engine::runtime::TaskRequest request;
   request.text_input = engine::runtime::Transcript{
       engine::io::json::require_string(body, "input"),
@@ -265,6 +284,23 @@ build_speech_request(const Value &body, const SpeechRequestContext &context) {
   return merged;
 }
 
+engine::runtime::TaskRequest
+build_speech_request(const Value &body, const SpeechRequestContext &context) {
+  // Everything read here is what the caller sent: a missing or ill-typed
+  // field, an unsupported speed or an unreadable voice_ref is theirs to fix,
+  // so it is a 400 rather than a 500 that sends them looking for a server
+  // fault. Configured presets were loaded at startup and are not read here.
+  try {
+    return read_speech_request(body, context);
+  } catch (const engine::runtime::InvalidRequestError &) {
+    throw;
+  } catch (const engine::runtime::CapacityError &) {
+    throw;
+  } catch (const std::runtime_error &error) {
+    throw engine::runtime::InvalidRequestError(error.what());
+  }
+}
+
 static bool is_missing_model_contract_error(std::string_view message) {
   return message.find("model contract spec not found for family '") !=
              std::string_view::npos ||
@@ -297,46 +333,18 @@ bool model_accepts_request_option(
 }
 
 // The `options.request` rows of the model's spec, as a JSON array, for
-// `GET /v1/models?include_params=true`. Rows are passed through as the spec
-// declares them; an enum row that names a known `preset` also gains the
-// preset's `values`, so a client needs no copy of the preset table. A spec need
-// not be on schema_version 1: older-format specs may document their options
-// too. Those skip the typed validator, so a row that is not an object is left
-// out. A spec with no request options gets "[]".
-std::string model_request_params_json(
-    std::string_view family,
-    const std::optional<std::filesystem::path> &model_spec_override,
-    const std::filesystem::path &model_path) {
+// Preserve declared rows and expand known enum presets for both option scopes.
+static std::string option_rows_json(const engine::io::json::Value *options,
+                                    const char *scope) {
   namespace json = engine::io::json;
-  json::Value spec;
-  {
-    engine::model_spec::ScopedSpecOverride scoped(model_spec_override,
-                                                  model_path);
-    try {
-      const auto spec_path =
-          engine::model_spec::find_contract_spec_path(family);
-      if (!spec_path.has_value()) {
-        return "[]";
-      }
-      spec = engine::model_spec::load_contract_spec(*spec_path);
-    } catch (const std::runtime_error &ex) {
-      if (!is_missing_model_contract_error(ex.what())) {
-        throw;
-      }
-      return "[]";
-    }
-  }
-  const auto *options = spec.find("options");
-  const auto *request = options != nullptr && options->is_object()
-                            ? options->find("request")
-                            : nullptr;
-  if (request == nullptr || !request->is_array()) {
+  const auto *entries = options && options->is_object() ? options->find(scope) : nullptr;
+  if (!entries || !entries->is_array()) {
     return "[]";
   }
   json::Value::Array rows;
-  rows.reserve(request->as_array().size());
+  rows.reserve(entries->as_array().size());
   const auto &presets = engine::model_spec::option_presets();
-  for (const auto &row : request->as_array()) {
+  for (const auto &row : entries->as_array()) {
     if (!row.is_object()) {
       continue;
     }
@@ -357,6 +365,34 @@ std::string model_request_params_json(
     rows.push_back(json::Value::make_object(std::move(expanded)));
   }
   return json::stringify(json::Value::make_array(std::move(rows)));
+}
+
+ModelDiscoveryJson model_discovery_json(
+    std::string_view family,
+    const std::optional<std::filesystem::path> &model_spec_override,
+    const std::filesystem::path &model_path) {
+  namespace json = engine::io::json;
+  json::Value spec;
+  {
+    engine::model_spec::ScopedSpecOverride scoped(model_spec_override,
+                                                  model_path);
+    try {
+      const auto spec_path =
+          engine::model_spec::find_contract_spec_path(family);
+      if (!spec_path.has_value()) {
+        return {};
+      }
+      spec = engine::model_spec::load_contract_spec(*spec_path);
+    } catch (const std::runtime_error &ex) {
+      if (!is_missing_model_contract_error(ex.what())) {
+        throw;
+      }
+      return {};
+    }
+  }
+  const auto *options = spec.find("options");
+  return {option_rows_json(options, "request"), option_rows_json(options, "session"),
+          json::stringify(spec)};
 }
 
 std::string json_quote(std::string_view value) {
@@ -439,13 +475,26 @@ model_config_from_json(const Value &body,
   model.task = engine::io::json::optional_string(body, "task", model.task);
   model.mode = engine::io::json::optional_string(body, "mode", model.mode);
   model.lazy = lazy;
-  if (body.find("device") != nullptr) {
+  const bool has_device = body.find("device") != nullptr;
+  const auto *device_name = body.find("device_name");
+  if (has_device && device_name != nullptr) {
+    throw engine::runtime::InvalidRequestError(
+        "model " + model.id + " cannot specify both device and device_name");
+  }
+  if (has_device) {
     const int device = engine::io::json::optional_i32(body, "device", 0);
     if (device < 0) {
       throw engine::runtime::InvalidRequestError(
           "device for model " + model.id + " must be >= 0");
     }
     model.device = device;
+  }
+  if (device_name != nullptr) {
+    if (!device_name->is_string() || device_name->as_string().empty()) {
+      throw engine::runtime::InvalidRequestError(
+          "device_name for model " + model.id + " must be a non-empty string");
+    }
+    model.device_name = device_name->as_string();
   }
   if (const auto *value = body.find("model_spec_override")) {
     const auto &selection = value->as_string();
@@ -546,6 +595,13 @@ const char *backend_name(engine::core::BackendType type) {
   return "unknown";
 }
 
+HttpResponse openapi_response() {
+  HttpResponse response;
+  response.content_type = "application/json";
+  response.body.assign(reinterpret_cast<const char *>(kAudioCppOpenApiJson), sizeof(kAudioCppOpenApiJson));
+  return response;
+}
+
 HttpResponse ui_service_worker_retirement_response() {
   HttpResponse response;
   response.status = 200;
@@ -606,8 +662,12 @@ void add_option_from_json(std::unordered_map<std::string, std::string> &options,
   }
 }
 
-std::vector<uint8_t>
-encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
+namespace {
+
+constexpr size_t kWavHeaderBytes = 44;
+constexpr uint16_t kPcmBits = 16;
+
+void validate_pcm16_audio(const engine::runtime::AudioBuffer &audio) {
   if (audio.sample_rate <= 0) {
     throw std::runtime_error("audio output sample rate must be positive");
   }
@@ -618,74 +678,119 @@ encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
     throw std::runtime_error(
         "audio output sample count must be divisible by channel count");
   }
+}
 
-  const uint16_t channels = static_cast<uint16_t>(audio.channels);
-  const uint16_t bits_per_sample = 16;
-  const uint32_t data_bytes =
-      static_cast<uint32_t>(audio.samples.size() * sizeof(int16_t));
-  const uint32_t riff_size = 36 + data_bytes;
-  const uint32_t byte_rate =
-      static_cast<uint32_t>(audio.sample_rate) * channels * bits_per_sample / 8;
-  const uint16_t block_align = channels * bits_per_sample / 8;
+void write_le16(unsigned char *out, uint16_t value) {
+  out[0] = static_cast<unsigned char>(value);
+  out[1] = static_cast<unsigned char>(value >> 8);
+}
 
-  std::vector<uint8_t> out;
-  out.reserve(44 + data_bytes);
-  auto append_bytes = [&](const void *data, size_t size) {
-    const auto *bytes = static_cast<const uint8_t *>(data);
-    out.insert(out.end(), bytes, bytes + size);
-  };
-  auto append_u16 = [&](uint16_t value) {
-    append_bytes(&value, sizeof(value));
-  };
-  auto append_u32 = [&](uint32_t value) {
-    append_bytes(&value, sizeof(value));
-  };
+void write_le32(unsigned char *out, uint32_t value) {
+  write_le16(out, static_cast<uint16_t>(value));
+  write_le16(out + 2, static_cast<uint16_t>(value >> 16));
+}
 
-  out.insert(out.end(), {'R', 'I', 'F', 'F'});
-  append_u32(riff_size);
-  out.insert(out.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
-  append_u32(16);
-  append_u16(1);
-  append_u16(channels);
-  append_u32(static_cast<uint32_t>(audio.sample_rate));
-  append_u32(byte_rate);
-  append_u16(block_align);
-  append_u16(bits_per_sample);
-  out.insert(out.end(), {'d', 'a', 't', 'a'});
-  append_u32(data_bytes);
-  for (float sample : audio.samples) {
-    sample = std::max(-1.0F, std::min(1.0F, sample));
-    const auto pcm = static_cast<int16_t>(std::lrint(sample * 32767.0F));
-    append_bytes(&pcm, sizeof(pcm));
+void write_pcm16_samples(unsigned char *out, const std::vector<float> &samples) {
+  constexpr size_t kBlockSamples = 4096;
+  // Convert in L1-friendly aligned blocks so both byte buffers share one loop.
+  int16_t pcm[kBlockSamples];
+  const uint16_t one = 1;
+  const bool little_endian = *reinterpret_cast<const unsigned char *>(&one) == 1;
+  for (size_t converted = 0; converted < samples.size();) {
+    const size_t count = std::min(kBlockSamples, samples.size() - converted);
+    const float *in = samples.data() + converted;
+    for (size_t i = 0; i < count; ++i) {
+      // Preserve the original clamp order, which maps NaN to +1.
+      const float sample = std::max(-1.0F, std::min(1.0F, in[i]));
+      pcm[i] = static_cast<int16_t>(
+          static_cast<int32_t>(std::nearbyint(sample * 32767.0F)));
+    }
+    if (little_endian) {
+      std::memcpy(out, pcm, count * sizeof(int16_t));
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        write_le16(out + i * sizeof(int16_t), static_cast<uint16_t>(pcm[i]));
+      }
+    }
+    out += count * sizeof(int16_t);
+    converted += count;
   }
+}
+
+template <typename Buffer>
+Buffer encode_wav(const engine::runtime::AudioBuffer &audio) {
+  validate_pcm16_audio(audio);
+  if (audio.channels > UINT16_MAX) {
+    throw std::runtime_error("WAV channel count exceeds the 16-bit field limit");
+  }
+  const uint32_t block_align =
+      static_cast<uint32_t>(audio.channels) * sizeof(int16_t);
+  if (block_align > UINT16_MAX) {
+    throw std::runtime_error(
+        "WAV block alignment exceeds the 16-bit field limit");
+  }
+  const uint64_t byte_rate =
+      static_cast<uint64_t>(audio.sample_rate) * block_align;
+  if (byte_rate > UINT32_MAX) {
+    throw std::runtime_error("WAV byte rate exceeds the 32-bit field limit");
+  }
+  const uint64_t data_bytes64 =
+      static_cast<uint64_t>(audio.samples.size()) * sizeof(int16_t);
+  if (data_bytes64 > 0xFFFFFFFFULL - 36ULL) {
+    throw std::runtime_error("WAV data chunk exceeds the 4 GiB RIFF limit (" +
+                             std::to_string(data_bytes64) + " bytes)");
+  }
+  if (data_bytes64 > std::numeric_limits<size_t>::max() - kWavHeaderBytes) {
+    throw std::runtime_error("WAV output exceeds the addressable buffer size");
+  }
+  const auto data_bytes = static_cast<uint32_t>(data_bytes64);
+
+  Buffer out(kWavHeaderBytes + static_cast<size_t>(data_bytes), 0);
+  auto *header = reinterpret_cast<unsigned char *>(out.data());
+  std::memcpy(header, "RIFF", 4);
+  write_le32(header + 4, 36 + data_bytes);
+  std::memcpy(header + 8, "WAVEfmt ", 8);
+  write_le32(header + 16, 16);
+  write_le16(header + 20, 1);
+  write_le16(header + 22, static_cast<uint16_t>(audio.channels));
+  write_le32(header + 24, static_cast<uint32_t>(audio.sample_rate));
+  write_le32(header + 28, static_cast<uint32_t>(byte_rate));
+  write_le16(header + 32, static_cast<uint16_t>(block_align));
+  write_le16(header + 34, kPcmBits);
+  std::memcpy(header + 36, "data", 4);
+  write_le32(header + 40, data_bytes);
+  write_pcm16_samples(header + kWavHeaderBytes, audio.samples);
   return out;
+}
+
+template <typename Buffer>
+Buffer encode_samples(const engine::runtime::AudioBuffer &audio) {
+  validate_pcm16_audio(audio);
+  Buffer out(audio.samples.size() * sizeof(int16_t), 0);
+  write_pcm16_samples(reinterpret_cast<unsigned char *>(out.data()),
+                      audio.samples);
+  return out;
+}
+
+} // namespace
+
+std::vector<uint8_t>
+encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
+  return encode_wav<std::vector<uint8_t>>(audio);
 }
 
 std::vector<uint8_t>
 encode_pcm16_samples(const engine::runtime::AudioBuffer &audio) {
-  if (audio.sample_rate <= 0) {
-    throw std::runtime_error("audio output sample rate must be positive");
-  }
-  if (audio.channels <= 0) {
-    throw std::runtime_error("audio output channel count must be positive");
-  }
-  if (audio.samples.size() % static_cast<size_t>(audio.channels) != 0) {
-    throw std::runtime_error(
-        "audio output sample count must be divisible by channel count");
-  }
+  return encode_samples<std::vector<uint8_t>>(audio);
+}
 
-  std::vector<uint8_t> out;
-  out.reserve(audio.samples.size() * sizeof(int16_t));
-  auto append_bytes = [&](const void *data, size_t size) {
-    const auto *bytes = static_cast<const uint8_t *>(data);
-    out.insert(out.end(), bytes, bytes + size);
-  };
-  for (float sample : audio.samples) {
-    sample = std::max(-1.0F, std::min(1.0F, sample));
-    const auto pcm = static_cast<int16_t>(std::lrint(sample * 32767.0F));
-    append_bytes(&pcm, sizeof(pcm));
-  }
-  return out;
+std::string encode_pcm16_wav_string(const engine::runtime::AudioBuffer &audio) {
+  return encode_wav<std::string>(audio);
+}
+
+std::string
+encode_pcm16_samples_string(const engine::runtime::AudioBuffer &audio) {
+  return encode_samples<std::string>(audio);
 }
 
 void write_sse(HttpStreamWriter &writer, const std::string &json) {
@@ -1064,6 +1169,207 @@ void write_transcript_detail_fields(std::ostringstream &out,
       [&](const std::string &name) { out << "," << json_quote(name) << ":"; });
 }
 
+// The text of a form field or query parameter as JSON; a parse error is the caller's to fix.
+static engine::io::json::Value parse_request_json(const std::string &text, const std::string &name) {
+  try {
+    return engine::io::json::parse(text);
+  } catch (const std::exception &ex) {
+    throw engine::runtime::InvalidRequestError(name + " is not valid JSON: " + ex.what());
+  }
+}
+
+engine::io::json::Value detail_options_object(const std::string &text) {
+  auto value = parse_request_json(text, "options");
+  if (!value.is_object()) {
+    throw engine::runtime::InvalidRequestError("options must be a JSON object of model request options");
+  }
+  return value;
+}
+
+std::unordered_map<std::string, std::string> chunking_strategy_options(const std::string &value) {
+  using engine::runtime::InvalidRequestError;
+  if (value.empty()) {
+    return {};
+  }
+  if (value == "auto") {
+    throw InvalidRequestError("chunking_strategy \"auto\" is not supported; send {\"type\":\"server_vad\","
+                              "\"silence_duration_ms\":N} (the model's endpoint_silence_ms)");
+  }
+  return chunking_strategy_options(parse_request_json(value, "chunking_strategy"));
+}
+
+std::unordered_map<std::string, std::string> chunking_strategy_options(const engine::io::json::Value &strategy) {
+  using engine::runtime::InvalidRequestError;
+  if (strategy.is_string()) {
+    return chunking_strategy_options(strategy.as_string());
+  }
+  const auto *type = strategy.is_object() ? strategy.find("type") : nullptr;
+  if (type == nullptr || !type->is_string() || type->as_string() != "server_vad") {
+    throw InvalidRequestError("chunking_strategy must be {\"type\":\"server_vad\", ...}");
+  }
+  // A non-negative integer number of milliseconds, small enough to pass on exactly.
+  const auto milliseconds = [](const std::string &key, const engine::io::json::Value &field) {
+    const double value = field.is_number() ? field.as_number() : -1.0;
+    if (!(value >= 0.0 && value <= std::numeric_limits<int32_t>::max()) || std::trunc(value) != value) {
+      throw InvalidRequestError("chunking_strategy " + key + " must be a non-negative integer number of ms");
+    }
+    return static_cast<int64_t>(value);
+  };
+  std::unordered_map<std::string, std::string> options;
+  for (const auto &[key, field] : strategy.as_object()) {
+    if (key == "type") {
+      continue;
+    }
+    if (key == "prefix_padding_ms") {
+      // The whole stream is transcribed, so there is no buffer to pad before speech.
+      (void)milliseconds(key, field);
+    } else if (key == "silence_duration_ms") {
+      options["endpoint_silence_ms"] = std::to_string(milliseconds(key, field));
+    } else if (key == "threshold") {
+      if (!field.is_number() || field.as_number() != 0.5) {
+        throw InvalidRequestError("chunking_strategy threshold: only the VAD's own 0.5 is supported");
+      }
+    } else {
+      throw InvalidRequestError("chunking_strategy " + key + " is not supported");
+    }
+  }
+  if (options.empty()) {
+    throw InvalidRequestError("chunking_strategy server_vad needs silence_duration_ms");
+  }
+  return options;
+}
+
+static void span_json(std::ostringstream &out, const engine::runtime::TimeSpan &span, int sample_rate) {
+  out << "\"start\":" << (static_cast<double>(span.start_sample) / sample_rate)
+      << ",\"end\":" << (static_cast<double>(span.end_sample) / sample_rate)
+      << ",\"start_sample\":" << span.start_sample << ",\"end_sample\":" << span.end_sample;
+}
+
+static bool same_word(const engine::runtime::WordTimestamp &a, const engine::runtime::WordTimestamp &b) {
+  return a.word == b.word && a.span.start_sample == b.span.start_sample && a.span.end_sample == b.span.end_sample &&
+         a.confidence == b.confidence;
+}
+
+std::optional<std::string> DetailStreamEvents::words_delta(size_t settled) {
+  // Words the client holds past `settled` stay as they are until the model settles them again; a later change
+  // to them goes out then. Only a list that became shorter than the client's takes words back.
+  const size_t held = std::min(sent_.size(), model_.size());
+  const size_t upper = std::max(settled, held);
+  const size_t compared = std::min(settled, held);
+  size_t first = 0;
+  while (first < compared && same_word(model_[first], sent_[first])) {
+    ++first;
+  }
+  if (first == compared) {
+    first = held;
+  }
+  if (first == upper && upper == sent_.size()) {
+    return std::nullopt;
+  }
+  // index: where these words start in the transcript's word list. It equals the number of words sent so far,
+  // unless the model changed a word it had settled; the client then replaces its words from index on.
+  std::ostringstream json;
+  json << "{\"type\":\"transcript.words.delta\",\"index\":" << first << ",\"words\":[";
+  for (size_t i = first; i < upper; ++i) {
+    json << (i != first ? "," : "") << "{\"word\":" << json_quote(model_[i].word) << ",";
+    span_json(json, model_[i].span, sample_rate_);
+    json << ",\"confidence\":" << model_[i].confidence << "}";
+  }
+  json << "],\"sample_rate\":" << sample_rate_ << "}";
+  sent_.resize(first);
+  sent_.insert(sent_.end(), model_.begin() + static_cast<std::ptrdiff_t>(first),
+               model_.begin() + static_cast<std::ptrdiff_t>(upper));
+  return json.str();
+}
+
+std::vector<std::string> DetailStreamEvents::events(const engine::runtime::StreamEvent &event) {
+  using Kind = engine::runtime::VoiceActivityEvent::Kind;
+  std::vector<std::string> out;
+  if (const auto &words = event.word_timestamps; !words.empty()) {
+    // Sessions append committed words or republish their whole word list. The last word of a whole list may
+    // still grow or move while the decoder works on it, unless the session says every word is final, so it
+    // waits until a later word follows it or the phrase it belongs to ends.
+    using Update = engine::runtime::WordTimestampsUpdate;
+    if (event.word_timestamps_update == Update::Append) {
+      model_.insert(model_.end(), words.begin(), words.end());
+      last_word_open_ = false;
+    } else {
+      model_ = words;
+      last_word_open_ = event.word_timestamps_update != Update::ReplaceFinal;
+    }
+  }
+  // A closed segment or the end of speech ends the phrase: the decoder adds nothing more to the words that
+  // start before it, so they are sent ahead of the segment event, the open last word included.
+  int64_t phrase_end = -1;
+  for (const auto &item : event.voice_activity) {
+    if (item.kind == Kind::SpeechSegment && item.segment.has_value()) {
+      phrase_end = std::max(phrase_end, item.segment->span.end_sample);
+    } else if (item.kind == Kind::SpeechEnd) {
+      phrase_end = std::max(phrase_end, item.sample);
+    }
+  }
+  if (!event.word_timestamps.empty() || phrase_end >= 0 || event.is_final) {
+    size_t settled = model_.size() - (last_word_open_ && !model_.empty() ? 1 : 0);
+    if (event.is_final) {
+      settled = model_.size();
+    }
+    while (settled < model_.size() && model_[settled].span.start_sample < phrase_end) {
+      ++settled;
+    }
+    if (auto json = words_delta(settled)) {
+      out.push_back(std::move(*json));
+    }
+  }
+  for (const auto &item : event.voice_activity) {
+    std::ostringstream json;
+    if (item.kind == Kind::SpeechStart || item.kind == Kind::SpeechEnd) {
+      const bool start = item.kind == Kind::SpeechStart;
+      json << "{\"type\":\"input_audio_buffer.speech_" << (start ? "started" : "stopped") << "\",\"audio_"
+           << (start ? "start" : "end") << "_ms\":" << (item.sample * 1000 / std::max(sample_rate_, 1))
+           << ",\"sample\":" << item.sample << ",\"sample_rate\":" << sample_rate_ << "}";
+    } else if (item.segment.has_value()) {
+      // id: the segment's index in the final segments array.
+      json << "{\"type\":\"transcript.text.segment\",\"id\":\"seg_" << next_segment_++ << "\",";
+      span_json(json, item.segment->span, sample_rate_);
+      json << ",\"confidence\":" << item.segment->confidence;
+      if (!item.segment->text.empty()) {
+        json << ",\"text\":" << json_quote(item.segment->text);
+      }
+      json << ",\"sample_rate\":" << sample_rate_ << "}";
+    } else {
+      continue;
+    }
+    out.push_back(json.str());
+  }
+  return out;
+}
+
+std::vector<std::string> DetailStreamEvents::final_events(const engine::runtime::TaskResult &result,
+                                                          const std::string &timing) {
+  std::vector<std::string> out;
+  // Only for a model that published words while it decoded; one that reports them with the final result
+  // only has them in transcript.text.done.
+  if (!model_.empty()) {
+    model_ = result.word_timestamps;
+    if (auto json = words_delta(model_.size())) {
+      out.push_back(std::move(*json));
+    }
+  }
+  std::ostringstream done;
+  done << "{\"type\":\"transcript.text.done\",\"text\":"
+       << (result.text_output ? json_quote(result.text_output->text) : "\"\"");
+  if (result.text_output && !result.text_output->language.empty()) {
+    done << ",\"language\":" << json_quote(result.text_output->language);
+  }
+  write_transcript_detail_fields(done, result);
+  if (!result.speech_segments.empty() || !result.speaker_turns.empty() || !result.word_timestamps.empty()) {
+    done << ",\"sample_rate\":" << sample_rate_;
+  }
+  done << ",\"timing\":" << timing << "}";
+  out.push_back(done.str());
+  return out;
+}
+
 std::string
 task_result_json_with_timing(const engine::runtime::TaskResult &result,
                              const std::string &timing) {
@@ -1379,6 +1685,15 @@ find_repository_root(const std::filesystem::path &request_base,
     return find_ancestor(resource_anchor, has_model_specs);
   }
   return std::nullopt;
+}
+
+std::filesystem::path
+resolve_model_embeddings_dir(const std::filesystem::path &model_path) {
+  std::error_code ec;
+  const auto base_dir = std::filesystem::is_regular_file(model_path, ec)
+      ? model_path.parent_path()
+      : model_path;
+  return base_dir / "embeddings";
 }
 
 } // namespace minitts::server

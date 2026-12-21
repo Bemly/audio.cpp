@@ -36,6 +36,8 @@ public:
     std::unique_ptr<core::PreparedGraph> context_graph;
     TensorValue context_input;
     std::vector<DitContextKV> context_kv;
+    enum class InputKind { Latent, Sequence, ConditionedSequence };
+    InputKind conditioning_input = InputKind::Latent;
     bool prepared = false;
     struct State {
         int64_t branches = 0, condition_branch = 0;
@@ -60,7 +62,7 @@ public:
                 TensorShape::from_dims({conditions.batch, conditioning.frames, config.output_channels}),
                 std::vector<float>(conditioning.latent.size(), 0));
             if (!conditioning.key_mask.empty()) {
-                const auto tokens = conditions.frames + config.memory_tokens;
+                const auto tokens = conditions.frames + config.memory_tokens + int64_t{config.prepend_condition_token};
                 std::vector<ggml_fp16_t> zeros(static_cast<size_t>(rows * tokens * tokens), ggml_fp32_to_fp16(0));
                 state.inputs.attention_mask = state.constants->make_tensor(
                     TensorShape::from_dims({rows, 1, tokens, tokens}), GGML_TYPE_F16,
@@ -72,7 +74,7 @@ public:
             core::write_tensor_f32(reference, conditioning.latent);
             if (!state.inputs.attention_mask.valid()) return;
             const auto rows = state.branches * conditions.batch;
-            const auto tokens = conditions.frames + config.memory_tokens;
+            const auto tokens = conditions.frames + config.memory_tokens + int64_t{config.prepend_condition_token};
             std::vector<ggml_fp16_t> mask(static_cast<size_t>(rows * tokens * tokens));
             for (int64_t b = 0; b < rows; ++b)
                 for (int64_t q = 0; q < tokens; ++q)
@@ -106,6 +108,7 @@ public:
         std::vector<float> times, durations, global_values;
     };
     struct SequenceState {
+        InputKind input_kind = InputKind::Sequence;
         std::unique_ptr<core::PreparedGraph> graph;
         TensorValue tokens, time, duration, global, positions, mask, indices, output, guidance;
         bool guided = false;
@@ -152,6 +155,10 @@ public:
                 frequencies[static_cast<size_t>(i)] = std::exp(-std::log(static_cast<float>(config.time_period)) *
                     static_cast<float>(i) / denominator);
             }
+        }
+        if (!names.time_frequencies.empty()) {
+            frequencies = source.require_f32(names.time_frequencies, {half, 1});
+            for (auto & frequency : frequencies) frequency *= 2.f * kPi;
         }
         if (config.modulation_storage_type != GGML_TYPE_F32 && config.modulation_storage_type != GGML_TYPE_F16 &&
             config.modulation_storage_type != GGML_TYPE_BF16)
@@ -210,13 +217,18 @@ public:
     }
 
     template<bool FixedPrefix = false>
-    void prepare(DitConditioning in, DitFixedPrefixConditioning * fixed = nullptr) {
+    void prepare(DitConditioning in, DitFixedPrefixConditioning * fixed = nullptr,
+        InputKind input_kind = InputKind::Latent) {
         const auto & c = config.model;
         if (in.frames <= 0 || in.batch <= 0 || in.branches <= 0 ||
             in.frame_features.size() != in.frame_channels.size() || in.vector_features.size() != in.vector_channels.size())
             throw std::invalid_argument(config.label + " invalid conditioning dimensions");
         const auto rows = in.batch * in.branches;
-        int64_t channels = c.output_channels;
+        if (input_kind == InputKind::ConditionedSequence &&
+            (!in.frame_channels.empty() || !in.vector_channels.empty() || !in.value_mask.empty() ||
+             !in.latent_mask.empty() || !in.local_condition.empty()))
+            throw std::invalid_argument(config.label + " sequence preparation accepts context/global conditioning only");
+        int64_t channels = input_kind == InputKind::ConditionedSequence ? c.input_channels : c.output_channels;
         for (size_t i = 0; i < in.frame_channels.size(); ++i) {
             if (in.frame_channels[i] <= 0 || in.frame_features[i].size() != static_cast<size_t>(rows * in.frames * in.frame_channels[i]))
                 throw std::invalid_argument(config.label + " frame conditioning shape mismatch");
@@ -233,7 +245,7 @@ public:
             (in.context_tokens <= 0 || in.context.size() != static_cast<size_t>(rows * in.context_tokens * c.context_dim))) ||
             (c.global_dim && in.global.size() != static_cast<size_t>(rows * c.global_dim)))
             throw std::invalid_argument(config.label + " conditioning feature shape mismatch");
-        if ((!in.value_mask.empty() && in.value_mask.size() != static_cast<size_t>(rows * (in.frames + c.memory_tokens))) ||
+        if ((!in.value_mask.empty() && in.value_mask.size() != static_cast<size_t>(rows * (in.frames + c.memory_tokens + int64_t{c.prepend_condition_token}))) ||
             (!in.latent_mask.empty() && in.latent_mask.size() != static_cast<size_t>(in.batch * in.frames)) ||
             (config.guidance == DitGuidance::AdaptiveProjected && in.branches > 1 && in.latent_mask.empty()))
             throw std::invalid_argument(config.label + " conditioning mask shape mismatch");
@@ -242,7 +254,7 @@ public:
         if constexpr (FixedPrefix) {
             if (fixed->frames <= 0 || fixed->frames >= in.frames ||
                 fixed->latent.size() != static_cast<size_t>(fixed->frames * in.batch * c.output_channels) ||
-                (!fixed->key_mask.empty() && fixed->key_mask.size() != static_cast<size_t>(rows * (in.frames + c.memory_tokens))))
+                (!fixed->key_mask.empty() && fixed->key_mask.size() != static_cast<size_t>(rows * (in.frames + c.memory_tokens + int64_t{c.prepend_condition_token}))))
                 throw std::invalid_argument(config.label + " invalid fixed reference prefix");
             if (config.guidance == DitGuidance::AdaptiveProjected)
                 throw std::invalid_argument(config.label + " fixed reference prefix does not support APG");
@@ -251,8 +263,12 @@ public:
         } else {
             changed |= static_cast<bool>(fixed_input);
         }
+        changed |= input_kind != conditioning_input;
         prepared = false;
-        if (changed) { state.reset(); context_graph.reset(); context_kv.clear(); context_store.reset(); }
+        if (changed) {
+            if (sequence && sequence->input_kind == InputKind::ConditionedSequence) sequence.reset();
+            state.reset(); context_graph.reset(); context_kv.clear(); context_store.reset();
+        }
         if constexpr (FixedPrefix) {
             if (!fixed_input) fixed_input = std::make_unique<FixedPrefixInputs>();
             fixed_input->conditioning = std::move(*fixed);
@@ -263,6 +279,7 @@ public:
         conditions = std::move(in);
         prepare_context();
         if (state) upload_conditions<FixedPrefix>();
+        conditioning_input = input_kind;
         prepared = true;
     }
 
@@ -285,8 +302,8 @@ public:
         if (state->inputs.local_condition.valid()) core::write_tensor_f32_slice(state->inputs.local_condition, 0,
             conditions.local_condition.data() + branch * conditions.batch * conditions.frames * config.model.local_condition_dim, static_cast<size_t>(count * conditions.frames * config.model.local_condition_dim));
         if (state->inputs.global.valid()) core::write_tensor_f32_slice(state->inputs.global, 0, conditions.global.data() + branch * conditions.batch * config.model.global_dim, static_cast<size_t>(count * config.model.global_dim));
-        if (state->inputs.value_mask.valid()) core::write_tensor_f32_slice(state->inputs.value_mask, 0, conditions.value_mask.data() + branch * conditions.batch * (conditions.frames + config.model.memory_tokens),
-            static_cast<size_t>(count * (conditions.frames + config.model.memory_tokens)));
+        if (state->inputs.value_mask.valid()) core::write_tensor_f32_slice(state->inputs.value_mask, 0, conditions.value_mask.data() + branch * conditions.batch * (conditions.frames + config.model.memory_tokens + int64_t{config.model.prepend_condition_token}),
+            static_cast<size_t>(count * (conditions.frames + config.model.memory_tokens + int64_t{config.model.prepend_condition_token})));
         state->condition_branch = branch;
     }
 
@@ -325,6 +342,8 @@ public:
 
     template<bool FixedPrefix = false>
     void ensure(int64_t branches, bool guided = false, DitSampler sampler = DitSampler::Euler) {
+        if (conditioning_input != InputKind::Latent)
+            throw std::logic_error(config.label + " latent prediction requires prepare_conditioning");
         if (!prepared) throw std::logic_error(config.label + " conditioning has not been prepared");
         if (branches <= 0 || branches > conditions.branches) throw std::invalid_argument(config.label + " unavailable guidance branches");
         if (state && state->branches == branches && state->guided == guided && state->sampler == sampler) return;
@@ -336,7 +355,7 @@ public:
         const auto rows = branches * conditions.batch;
         const auto & c = config.model;
         const auto constant = [&](const TensorShape & shape) { return s.constants->make_f32(shape, std::vector<float>(static_cast<size_t>(shape.num_elements()), 0)); };
-        const auto tokens = conditions.frames + c.memory_tokens;
+        const auto tokens = conditions.frames + c.memory_tokens + int64_t{c.prepend_condition_token};
         {
             for (const auto width : conditions.frame_channels) s.inputs.frame_conditions.push_back(constant(TensorShape::from_dims({rows, conditions.frames, width})));
             for (const auto width : conditions.vector_channels) s.inputs.vector_conditions.push_back(constant(TensorShape::from_dims({rows, width})));
@@ -429,7 +448,8 @@ public:
     void ensure_graph_frequencies();
     DitModulationBank prepare_modulations(const std::vector<float> & times,
         const std::vector<float> & durations, const std::vector<float> & global, DitOperationStats * stats);
-    std::vector<float> predict_sequence(const DitSequenceRequest & request, DitOperationStats * stats);
+    std::vector<float> predict_sequence(const DitSequenceRequest & request, DitOperationStats * stats,
+        InputKind input_kind = InputKind::Sequence);
     void reserve_prefix_cache(DitPrefixCacheConfig requested);
     void prepare_prefix_graphs(int64_t prefill_frames);
     void initialize_prefix_state();
@@ -454,11 +474,14 @@ TensorValue DitRuntime::Impl::embed_time(core::ModuleBuildContext & ctx, const T
     if (config.time_scale != 1) scaled = ScaleBiasModule({config.time_scale, 0}).build(ctx, input);
     TimestepEmbeddingConfig time_config{config.model.time_features, config.model.hidden_size,
         config.model.norm_eps, TimestepEmbeddingNorm::None};
+    time_config.order = config.timestep_embedding_order;
     return TimestepEmbeddingModule(time_config).build(ctx, scaled, {graph_frequencies, embedding[0], embedding[1], std::nullopt});
 }
 
 DitModulationBank DitRuntime::Impl::prepare_modulations(const std::vector<float> & times,
     const std::vector<float> & durations, const std::vector<float> & global, DitOperationStats * stats) {
+    if (config.model.prepend_condition_token)
+        throw std::invalid_argument(config.label + " condition tokens require direct timestep conditioning, not a modulation bank");
     const auto rows = static_cast<int64_t>(times.size());
     const auto & c = config.model;
     const auto global_rows = c.global_dim ? static_cast<int64_t>(global.size() / c.global_dim) : 0;
@@ -521,12 +544,24 @@ DitModulationBank DitRuntime::Impl::prepare_modulations(const std::vector<float>
     return {rows, width};
 }
 
-std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest & request, DitOperationStats * stats) {
+std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest & request, DitOperationStats * stats,
+    InputKind input_kind) {
+    if (config.model.prepend_condition_token)
+        throw std::invalid_argument(config.label + " condition-token composition uses prepare_conditioning and predict/predict_cfg, not hidden-token sequence execution");
     const auto & c = config.model;
     const bool precomputed = request.modulation_start >= 0;
     const bool has_duration = request.durations && !request.durations->empty();
     const bool has_mask = request.attention_mask && !request.attention_mask->empty();
     const auto rows = request.batch, frames = request.frames;
+    if (input_kind == InputKind::ConditionedSequence) {
+        if (c.context_dim && config.conditioning_cache != DitConditioningCache::ProjectedKV)
+            throw std::invalid_argument(config.label + " sequence cross-attention requires projected K/V caching");
+        if (!prepared || conditioning_input != InputKind::ConditionedSequence ||
+            rows != conditions.batch * conditions.branches)
+            throw std::invalid_argument(config.label + " conditioned sequence prediction requires matching prepare_sequence_conditioning");
+    } else if (conditioning_input == InputKind::ConditionedSequence) {
+        throw std::logic_error(config.label + " prepared sequence conditioning requires predict_conditioned_sequence");
+    }
     if (rows <= 0 || frames <= 0 || request.tokens.size() != static_cast<size_t>(rows * frames * c.input_channels) ||
         request.output_start < 0 || request.output_tokens < 0 || request.output_start + request.output_tokens > frames)
         throw std::invalid_argument(config.label + " sequence shape/range mismatch");
@@ -541,13 +576,14 @@ std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest &
         throw std::invalid_argument(config.label + " sequence positions/mask shape mismatch");
     const auto started = std::chrono::steady_clock::now();
     if (!precomputed) ensure_graph_frequencies();
-    if (!sequence || sequence->batch != rows || sequence->frames != frames || sequence->precomputed != precomputed ||
+    if (!sequence || sequence->input_kind != input_kind || sequence->batch != rows || sequence->frames != frames || sequence->precomputed != precomputed ||
         sequence->has_duration != has_duration || sequence->has_mask != has_mask ||
         sequence->output_start != request.output_start || sequence->output_tokens != request.output_tokens ||
         sequence->guided != request.guidance.has_value()) {
         sequence.reset();
         sequence = std::make_unique<SequenceState>();
         auto & s = *sequence;
+        s.input_kind = input_kind;
         s.batch = rows; s.frames = frames; s.precomputed = precomputed; s.has_duration = has_duration; s.has_mask = has_mask;
         s.output_start = request.output_start; s.output_tokens = request.output_tokens; s.guided = request.guidance.has_value();
         s.graph = std::make_unique<core::PreparedGraph>(execution,
@@ -557,9 +593,12 @@ std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest &
             auto value = core::make_tensor(ctx, type, shape); ggml_set_input(value.tensor); return value;
         };
         s.tokens = input(GGML_TYPE_F32, TensorShape::from_dims({rows, frames, c.input_channels}));
-        s.positions = input(GGML_TYPE_I32, TensorShape::from_dims({frames}));
+        if (input_kind == InputKind::Sequence || c.self_attention.rotary.dimensions > 0 ||
+            (c.context_dim && c.cross_rotary && c.cross_rotary->dimensions > 0))
+            s.positions = input(GGML_TYPE_I32, TensorShape::from_dims({frames}));
         DitForwardInputs in;
         in.latent = s.tokens; in.positions = s.positions; in.output_start = request.output_start; in.output_tokens = request.output_tokens;
+        if (input_kind == InputKind::ConditionedSequence) in.context_kv = context_kv;
         if (precomputed) {
             s.indices = input(GGML_TYPE_I32, TensorShape::from_dims({rows}));
             in.modulations = EmbeddingModule({modulation->rows, modulation->output.shape.last_dim()}).build(ctx, s.indices, modulation->output);
@@ -598,10 +637,12 @@ std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest &
         if (s.duration.valid()) core::write_tensor_f32(s.duration, *request.durations);
         if (s.global.valid()) core::write_tensor_f32(s.global, *request.global);
     }
-    std::vector<int32_t> positions(static_cast<size_t>(frames));
-    if (request.positions && !request.positions->empty()) positions = *request.positions;
-    else for (int64_t i = 0; i < frames; ++i) positions[static_cast<size_t>(i)] = static_cast<int32_t>(i);
-    core::write_tensor_i32(s.positions, positions);
+    if (input_kind == InputKind::Sequence || s.positions.valid()) {
+        std::vector<int32_t> positions(static_cast<size_t>(frames));
+        if (request.positions && !request.positions->empty()) positions = *request.positions;
+        else for (int64_t i = 0; i < frames; ++i) positions[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        core::write_tensor_i32(s.positions, positions);
+    }
     if (has_mask) {
         std::vector<ggml_fp16_t> mask(request.attention_mask->size());
         for (size_t i = 0; i < mask.size(); ++i) mask[i] = ggml_fp32_to_fp16((*request.attention_mask)[i] ? 0.f : -std::numeric_limits<float>::infinity());
@@ -621,6 +662,8 @@ std::vector<float> DitRuntime::Impl::predict_sequence(const DitSequenceRequest &
 }
 
 void DitRuntime::Impl::reserve_prefix_cache(DitPrefixCacheConfig requested) {
+    if (config.model.prepend_condition_token)
+        throw std::invalid_argument(config.label + " changing condition tokens cannot use the hidden-token prefix cache");
     const int64_t maximum = std::numeric_limits<int32_t>::max();
     if (requested.capacity <= 0 || requested.banks <= 0 || requested.batch <= 0 ||
         requested.branches <= 0 || requested.branches > 2 || requested.unit_tokens <= 0 ||
@@ -922,6 +965,9 @@ DitRuntime::DitRuntime(core::ExecutionContext & execution, const assets::TensorS
     : impl_(std::make_unique<Impl>(execution, source, std::move(config), names)) {}
 DitRuntime::~DitRuntime() = default;
 void DitRuntime::prepare_conditioning(DitConditioning conditioning) { impl_->prepare(std::move(conditioning)); }
+void DitRuntime::prepare_sequence_conditioning(DitConditioning conditioning) {
+    impl_->prepare(std::move(conditioning), nullptr, Impl::InputKind::ConditionedSequence);
+}
 void DitRuntime::prepare_conditioning(DitConditioning conditioning, DitFixedPrefixConditioning prefix) {
     impl_->prepare<true>(std::move(conditioning), &prefix);
 }
@@ -945,6 +991,9 @@ DitModulationBank DitRuntime::prepare_modulations(const std::vector<float> & tim
 }
 std::vector<float> DitRuntime::predict_sequence(const DitSequenceRequest & request, DitOperationStats * stats) {
     return impl_->predict_sequence(request, stats);
+}
+std::vector<float> DitRuntime::predict_conditioned_sequence(const DitSequenceRequest & request, DitOperationStats * stats) {
+    return impl_->predict_sequence(request, stats, Impl::InputKind::ConditionedSequence);
 }
 void DitRuntime::reserve_prefix_cache(DitPrefixCacheConfig config) { impl_->reserve_prefix_cache(config); }
 void DitRuntime::reset_prefix_cache() {
@@ -973,6 +1022,7 @@ std::vector<float> DitRuntime::predict_prefix(const std::vector<float> & tokens,
 void DitRuntime::release_graphs() {
     impl_->prefix.reset(); impl_->sequence.reset(); impl_->modulation.reset(); impl_->frequency_cache.reset(); impl_->graph_frequencies = {};
     impl_->state.reset(); impl_->context_graph.reset(); impl_->context_kv.clear(); impl_->context_store.reset(); impl_->prepared = false;
+    impl_->conditioning_input = Impl::InputKind::Latent;
 }
 
 } // namespace engine::modules

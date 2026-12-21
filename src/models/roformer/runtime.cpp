@@ -94,13 +94,17 @@ struct MaskGroupWeights {
     LinearWeights projection;
 };
 
+struct MaskWeights {
+    std::vector<MaskBandWeights> mask_bands;
+    std::optional<LinearWeights> mask_first_batched;
+    std::vector<MaskGroupWeights> mask_groups;
+};
+
 struct MelBandWeights {
     std::shared_ptr<core::BackendWeightStore> store;
     std::vector<BandSplitWeights> band_split;
     std::vector<AxialTransformerWeights> layers;
-    std::vector<MaskBandWeights> mask_bands;
-    std::optional<LinearWeights> mask_first_batched;
-    std::vector<MaskGroupWeights> mask_groups;
+    std::vector<MaskWeights> masks;
     core::TensorValue final_norm;
 };
 
@@ -111,10 +115,6 @@ MelBandWeights load_mel_band_weights(
     assets_ns::TensorStorageType storage_type) {
     validate_roformer_weight_storage_type(storage_type);
     const auto & config = assets.config;
-    if (config.num_stems != 1) {
-        throw std::runtime_error(
-            config.family() + " native runtime currently supports only single-stem checkpoints");
-    }
     const auto & source = *assets.tensor_source;
 
     MelBandWeights weights;
@@ -227,6 +227,10 @@ MelBandWeights load_mel_band_weights(
         weights.layers.push_back(std::move(axial));
     }
 
+    weights.masks.resize(static_cast<size_t>(config.num_stems));
+    for (int stem = 0; stem < config.num_stems; ++stem) {
+        auto & mask_weights = weights.masks[static_cast<size_t>(stem)];
+        const std::string mask_prefix = "mask_estimators." + std::to_string(stem) + ".to_freqs.";
     const int hidden_dim = config.dim * config.mlp_expansion_factor;
     // BS-RoFormer's first mask projection has the same shape for every band.
     // Pack the original weight bytes so one batched matmul can replace the
@@ -240,7 +244,7 @@ MelBandWeights load_mel_band_weights(
         std::string group_dtype;
         int64_t previous_dim = -1;
         for (size_t band = 0; band < config.band_input_dims.size(); ++band) {
-            const std::string prefix = "mask_estimators.0.to_freqs." + std::to_string(band) + ".0.";
+                const std::string prefix = mask_prefix + std::to_string(band) + ".0.";
             const auto first = source.require_metadata(prefix + "0.weight").dtype;
             if (band == 0) first_dtype = first;
             if (first != first_dtype) batch_mask_first = false;
@@ -256,7 +260,7 @@ MelBandWeights load_mel_band_weights(
         std::vector<float> packed_bias;
         ggml_type weight_type = GGML_TYPE_F32;
         for (size_t band = 0; band < config.band_input_dims.size(); ++band) {
-            const std::string prefix = "mask_estimators.0.to_freqs." + std::to_string(band) + ".0.0";
+                const std::string prefix = mask_prefix + std::to_string(band) + ".0.0";
             auto tensor = source.require_tensor(
                 prefix + ".weight", storage_type, {hidden_dim, config.dim});
             if (band == 0) {
@@ -275,7 +279,7 @@ MelBandWeights load_mel_band_weights(
         first.bias = weights.store->make_f32(
             core::TensorShape::from_dims({config.num_bands, 1, hidden_dim}),
             std::move(packed_bias));
-        weights.mask_first_batched = std::move(first);
+            mask_weights.mask_first_batched = std::move(first);
 
         for (size_t start = 0; start < config.band_input_dims.size();) {
             const int64_t output_dim = config.band_input_dims[start] * 2;
@@ -288,7 +292,7 @@ MelBandWeights load_mel_band_weights(
             std::vector<float> group_bias;
             ggml_type group_type = GGML_TYPE_F32;
             for (size_t band = start; band < end; ++band) {
-                const std::string prefix = "mask_estimators.0.to_freqs." +
+                    const std::string prefix = mask_prefix +
                     std::to_string(band) + ".0.2";
                 auto tensor = source.require_tensor(
                     prefix + ".weight", storage_type, {output_dim, hidden_dim});
@@ -311,13 +315,13 @@ MelBandWeights load_mel_band_weights(
             group.projection.bias = weights.store->make_f32(
                 core::TensorShape::from_dims({group.band_count, 1, output_dim}),
                 std::move(group_bias));
-            weights.mask_groups.push_back(std::move(group));
+                mask_weights.mask_groups.push_back(std::move(group));
             start = end;
         }
     }
-    weights.mask_bands.reserve(static_cast<size_t>(config.band_input_dims.size()));
+        mask_weights.mask_bands.reserve(static_cast<size_t>(config.band_input_dims.size()));
     for (size_t band = 0; !batch_mask_first && band < config.band_input_dims.size(); ++band) {
-        const std::string prefix = "mask_estimators.0.to_freqs." + std::to_string(band) + ".0";
+            const std::string prefix = mask_prefix + std::to_string(band) + ".0";
         MaskBandWeights band_weights;
         band_weights.layers.reserve(static_cast<size_t>(config.mask_estimator_linear_layers));
         for (int layer = 0; layer < config.mask_estimator_linear_layers; ++layer) {
@@ -334,7 +338,8 @@ MelBandWeights load_mel_band_weights(
                 in_dim,
                 true));
         }
-        weights.mask_bands.push_back(std::move(band_weights));
+            mask_weights.mask_bands.push_back(std::move(band_weights));
+        }
     }
 
     if (config.has_final_norm) {
@@ -638,7 +643,7 @@ core::TensorValue build_band_split(
 core::TensorValue build_mask_output(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
-    const MelBandWeights & weights,
+    const MaskWeights & weights,
     const RoformerArchitectureConfig & config) {
     core::TensorValue batched_hidden;
     if (weights.mask_first_batched.has_value()) {
@@ -859,7 +864,7 @@ public:
         auto build_ctx = make_build_context(execution_context, config.family().c_str());
         constants_->begin_graph();
         input_shape_ = core::TensorShape::from_dims({1, config.chunk_frames, config.total_band_input_dim});
-        output_shape_ = core::TensorShape::from_dims({1, config.chunk_frames, config.total_band_input_dim});
+        output_shape_ = core::TensorShape::from_dims({config.num_stems, config.chunk_frames, config.total_band_input_dim});
 
         auto input = core::make_tensor(build_ctx, GGML_TYPE_F32, input_shape_);
         input_ = input.tensor;
@@ -901,7 +906,11 @@ public:
             x = build_reference_rms_norm(
                 build_ctx, x, config.dim, weights_.final_norm);
         }
-        auto output = build_mask_output(build_ctx, x, weights_, config);
+        auto output = build_mask_output(build_ctx, x, weights_.masks.front(), config);
+        for (size_t stem = 1; stem < weights_.masks.size(); ++stem) {
+            auto mask = build_mask_output(build_ctx, x, weights_.masks[stem], config);
+            output = modules::ConcatModule({0}).build(build_ctx, output, mask);
+        }
         output = ensure_contiguous(build_ctx, output);
         output_ = output.tensor;
         ggml_set_output(output_);
@@ -953,7 +962,7 @@ std::vector<float> build_band_features(
 }
 
 std::vector<float> apply_masks_to_stft(
-    const std::vector<float> & raw_masks,
+    const float * raw_masks,
     const engine::audio::AudioTensor & stft,
     const RoformerArchitectureConfig & config) {
     const int64_t channels = config.channels;
@@ -1264,15 +1273,26 @@ void finish_runtime_chunk(
     const auto & window = engine::audio::get_cached_stft_window(stft_config);
     const auto & stft = prepared.stft;
     const auto mask_start = Clock::now();
-    auto masked = apply_masks_to_stft(raw_masks, stft, config);
+    const auto mask_samples = static_cast<size_t>(config.chunk_frames) * config.total_band_input_dim;
+    auto masked = apply_masks_to_stft(raw_masks.data(), stft, config);
+    const auto spectrum_samples = masked.size();
+    masked.resize(static_cast<size_t>(config.num_stems) * spectrum_samples);
+    for (int stem = 1; stem < config.num_stems; ++stem) {
+        auto stem_spectrum = apply_masks_to_stft(raw_masks.data() + static_cast<size_t>(stem) * mask_samples, stft, config);
+        std::copy(stem_spectrum.begin(), stem_spectrum.end(),
+            masked.begin() + static_cast<size_t>(stem) * spectrum_samples);
+    }
     engine::debug::timing_log_scalar(
         log_prefix + "mask_apply_ms",
         engine::debug::elapsed_ms(mask_start));
     const auto istft_start = Clock::now();
-    auto vocals = compute_roformer_istft(
+    // Fold stems into channels for one batched inverse transform, as upstream
+    // does with (batch, stem, channel). Each lane retains its own overlap sum.
+    const int output_channels = config.channels * config.num_stems;
+    auto separated = compute_roformer_istft(
         masked,
         window,
-        config.channels,
+        output_channels,
         config.stft_freq_bins,
         config.chunk_frames,
         config.chunk_size,
@@ -1281,10 +1301,10 @@ void finish_runtime_chunk(
     engine::debug::timing_log_scalar(
         log_prefix + "istft_ms",
         engine::debug::elapsed_ms(istft_start));
-    if (vocals.shape.size() != 2 || vocals.shape[0] != config.channels || vocals.shape[1] != config.chunk_size) {
+    if (separated.shape.size() != 2 || separated.shape[0] != output_channels || separated.shape[1] != config.chunk_size) {
         throw std::runtime_error("RoFormer ISTFT returned an unexpected waveform shape");
     }
-    output_planar = std::move(vocals.values);
+    output_planar = std::move(separated.values);
 }
 
 }  // namespace

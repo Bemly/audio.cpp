@@ -60,7 +60,7 @@ ggml_tensor * conv1d_pertap_channel_fast(
 
 enum class Conv2dLayout { ChannelsFirst, ChannelsLast };
 
-enum class Conv2dImpl { Default, ChannelFast };
+enum class Conv2dImpl { Default, ChannelFast, Direct };
 
 struct Conv2dConfig {
     int64_t in_channels = 0;
@@ -81,7 +81,7 @@ struct Conv2dConfig {
     bool cuda_f16_output = false;
     // Metal: FP32 per-tap GEMMs avoid materializing large im2col buffers.
     bool metal_per_tap = false;
-    // Opt-in Metal F32 implicit MMA, IC divisible by 32; other cases retain the existing path.
+    // Opt-in implicit GEMM for Vulkan, CUDA/HIP with F16 weights, or Metal with IC divisible by 32.
     bool implicit_gemm = false;
     // Channel-fast lowering for ChannelsLast activations, where supported.
     Conv2dImpl impl = Conv2dImpl::Default;
@@ -99,6 +99,7 @@ public:
     Conv2dModule(Conv2dConfig config, bool cuda_cudnn, bool cuda_f16_output, bool metal_per_tap);
 
     const Conv2dConfig & config() const noexcept;
+    bool uses_implicit_gemm(core::BackendType backend, ggml_type input, ggml_type weight) const noexcept;
     const core::ModuleSchema & schema() const noexcept;
 
     core::TensorValue build(
@@ -149,6 +150,10 @@ struct Conv3dConfig {
     // Replicate depth borders while packing for cuDNN. Right = 2*padding_depth-left.
     // -1 keeps ordinary zero padding. Requires cuda_cudnn.
     int cuda_replicate_depth_left = -1;
+    // CUDA F16 weights, F32 activations, stride-one 3x3x3 or 7x7x7 with same padding.
+    bool implicit_gemm = false;
+    // Metal equivalent; separate opt-in so existing renderer selections stay unchanged.
+    bool metal_implicit_gemm = false;
 };
 
 struct Conv3dWeights {

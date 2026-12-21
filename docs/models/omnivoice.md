@@ -225,6 +225,24 @@ includes the reference audio: a 14 s reference alone costs about 393 prompt toke
 short rungs (seq256/384) only engage with a short reference clip; anything above a rung's
 capacity runs the CPU graph.
 
+### RKNN zero-op packed-weight cache
+
+The `rknn_zeroop` execution plan caches packed weights under
+`<model dir>/rknn-zeroop-cache/packed-v2`. `AUDIOCPP_RKNN_ZEROOP_CACHE`
+overrides the parent directory; an empty value disables disk caching.
+The framework [disk cache](../framework/disk_cache.md) manages atomic writes,
+checksums, locking, temporary-file cleanup and eviction, limited to 224 entries
+and 2 GiB. This allows two complete checkpoint weight sets to coexist within
+the byte limit, avoiding repacking when alternating between them. Keys include
+the existing weight fingerprint and native packing layout.
+Missing or corrupt operands are repacked individually; cache I/O failures are
+reported through the existing `omnivoice.rknn_zeroop` warning log. Device-sync
+failures stop initialization.
+
+Old `ovz_*.bin` entries are ignored and can be removed after migration. The first
+load creates the new-format entries. Normal CPU/CUDA/Vulkan execution and the
+in-memory reference-prompt cache are unchanged.
+
 ## Native Batching
 
 Offline OmniVoice sessions implement native batching
@@ -246,7 +264,7 @@ another. The model must be configured with `mode=offline`.
 - Audio decoding and post-processing still run per request.
 
 RTX 4090, `generator_weight_type=f16`, `audio_tokenizer_weight_type=f16`, 16
-steps, voice clone (`tests/omnivoice/omnivoice_batch_test`):
+steps, voice clone ([historical batch runner](https://github.com/0xShug0/audio.cpp/blob/checkpoint/before-tests-cleanup/tests/omnivoice/omnivoice_batch_test.cpp)):
 
 | Workload | Before (`packed_cfg=false`, `device_scoring=false`) | Default | `perf_mode=flash_attention` |
 |---|---:|---:|---:|

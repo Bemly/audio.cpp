@@ -1,4 +1,5 @@
 #include "engine/community_models/piper_tts/session.h"
+#include "engine/community_models/piper_tts/language.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
@@ -8,7 +9,6 @@
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -65,7 +65,7 @@ int64_t chunk_size_from_request(const runtime::TaskRequest & request) {
         {"text_chunk_size", "chunk_size"});
     const int64_t chunk_size = value.value_or(280);
     if (chunk_size <= 0) {
-        throw std::runtime_error("Piper TTS text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("Piper TTS text_chunk_size must be positive");
     }
     return chunk_size;
 }
@@ -181,7 +181,7 @@ PiperTtsGenerationOptions PiperTtsSession::generation_options(
         out.variation = *value;
     }
     if (out.variation < 0.0F || out.variation > 1.0F) {
-        throw std::runtime_error("Piper TTS variation must be between 0.0 and 1.0");
+        throw runtime::InvalidRequestError("Piper TTS variation must be between 0.0 and 1.0");
     }
     if (const auto value = runtime::parse_finite_float_option(
             request.options,
@@ -189,7 +189,7 @@ PiperTtsGenerationOptions PiperTtsSession::generation_options(
         out.duration_variation = *value;
     }
     if (out.duration_variation < 0.0F || out.duration_variation > 2.0F) {
-        throw std::runtime_error("Piper TTS duration_variation must be between 0.0 and 2.0");
+        throw runtime::InvalidRequestError("Piper TTS duration_variation must be between 0.0 and 2.0");
     }
     if (const auto value = runtime::parse_u32_option(request.options, {"seed"})) {
         out.seed = *value;
@@ -205,10 +205,7 @@ runtime::TaskResult PiperTtsSession::run(const runtime::TaskRequest & request) {
     if (request.audio_input.has_value()) {
         throw std::runtime_error("Piper TTS does not accept audio input");
     }
-    if (!request.text_input->language.empty() &&
-        request.text_input->language != "en" &&
-        request.text_input->language != "en-us" &&
-        request.text_input->language != "English") {
+    if (!piper_tts::accepts_language("en", request.text_input->language)) {
         throw std::runtime_error("Piper TTS supports English only");
     }
     const int64_t chunk_size = chunk_size_from_request(request);

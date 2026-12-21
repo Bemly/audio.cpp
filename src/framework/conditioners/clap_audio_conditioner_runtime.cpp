@@ -862,6 +862,10 @@ struct ClapAudioConditionerRuntime::Impl {
           weights(load_weights(*source, config, execution.backend(), execution.backend_type(), options)) {
     }
 
+    ~Impl() {
+        release_runtime_graphs();
+    }
+
     ClapAudioEmbedding encode_audio(
         const std::vector<float> & waveform,
         int64_t batch,
@@ -874,7 +878,7 @@ struct ClapAudioConditionerRuntime::Impl {
             ggml_backend_tensor_set(frontend_input.tensor, padded.data(), 0, padded.size() * sizeof(float));
         });
         const double frontend_compute_ms = debug::measure_ms([&]() {
-            ggml_backend_graph_compute(execution.backend(), frontend_graph);
+            core::compute_backend_graph(execution.backend(), frontend_graph);
         });
         std::vector<float> logmel;
         const double frontend_read_ms = debug::measure_ms([&]() {
@@ -894,7 +898,7 @@ struct ClapAudioConditionerRuntime::Impl {
             ggml_backend_tensor_set(input.tensor, image_values.data(), 0, image_values.size() * sizeof(float));
         });
         const double encoder_compute_ms = debug::measure_ms([&]() {
-            ggml_backend_graph_compute(execution.backend(), graph);
+            core::compute_backend_graph(execution.backend(), graph);
         });
         ClapAudioEmbedding embedding;
         embedding.batch = batch;

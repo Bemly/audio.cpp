@@ -7,7 +7,7 @@
 | Family | `vieneu_v3_turbo` (alias: `vietneu_tts`, the name of the first community port) |
 | Model directory | `models/VieNeu-TTS-v3-Turbo-GGUF` |
 | Task | `tts` (including reference voice cloning) |
-| Modes | `offline` |
+| Modes | `offline`, `streaming` |
 | Languages | `vi`, `en` |
 | Text input | **SEA-G2P phonemes** (see below), not raw text |
 | Voice input | Reference WAV, or pre-encoded reference codes + speaker embedding |
@@ -174,7 +174,7 @@ Defaults follow `Vieneu.infer()` in the Python package. Use `--request-option na
 | `subtalker_temperature` / `subtalker_top_k` / `subtalker_top_p` | = main | Acoustic decoder overrides. |
 | `codes_dump_file` | — | Parity debugging: appends prompt ids, reference codes and generated codes as text. |
 
-Session options: `vieneu_v3_turbo.weight_type` (`native|f32|f16|bf16|q8_0`), `vieneu_v3_turbo.mem_saver`, `vieneu_v3_turbo.voice_prompt_cache_slots`. Options written with the old `vietneu_tts.` prefix are still accepted (mapped to the current prefix, with a deprecation note in the log); an unknown option is rejected rather than ignored.
+Session options: `vieneu_v3_turbo.weight_type` (`native|f32|f16|bf16|q8_0`), `vieneu_v3_turbo.code_predictor_backend` (`auto|cpu`, default `auto` — set `cpu` to run the 15-step per-frame acoustic decoder on CPU while keeping the talker backbone and speech decoder on GPU, avoiding per-step launch/sync overhead on Vulkan or Metal), `vieneu_v3_turbo.mem_saver`, `vieneu_v3_turbo.voice_prompt_cache_slots`, and arena/context size options (`talker_graph_arena_mb=32`, `talker_constant_context_mb=4`, `code_predictor_constant_context_mb=4`, `speech_decoder_constant_context_mb=4`). Options written with the old `vietneu_tts.` prefix are still accepted (mapped to the current prefix, with a deprecation note in the log); an unknown option is rejected rather than ignored.
 
 ## Parity and performance
 
@@ -207,11 +207,30 @@ The text-level rules of the Python engine that need the normaliser — cutting a
 connectives, never between two number words — are not here: they belong with a
 text front end rather than as a second copy.
 
+## Streaming
+
+`vieneu_v3_turbo` supports `--mode streaming` for `tts`. Each 80 ms frame (16 RVQ codes) is decoded incrementally through the causal `MOSS-Audio-Tokenizer-Nano` decoder as soon as the acoustic decoder produces it and published immediately as a `StreamEvent` (3,840 stereo samples at 48 kHz), while `StreamingPauseTracker` preserves the natural inter-chunk seam pauses (`0.70 s` paragraph, `0.50 s` sentence, `0.30 s` minor) without buffering whole chunks.
+
+```bash
+audiocpp_cli --task tts --mode streaming --family vieneu_v3_turbo \
+  --model models/VieNeu-TTS-v3-Turbo-GGUF/vieneu-v3-turbo-q8_0.gguf --backend cpu \
+  --text "<phonemes>" \
+  --request-option reference_codes_file=models/VieNeu-TTS-v3-Turbo-GGUF/voices/minh_quan_pro/ref_codes.txt \
+  --request-option speaker_embedding_file=models/VieNeu-TTS-v3-Turbo-GGUF/voices/minh_quan_pro/speaker.emb.txt \
+  --out stream.wav --out-dir stream_chunks
+```
+
+In `audiocpp_server`, load the model with `"mode": "streaming"` and call `/v1/audio/speech` with `"stream_format": "sse"` (or `"audio"`) and `"response_format": "pcm"`.
+
+Notes on streaming behavior:
+- `auto_frame_cap` remains active to prevent runaway generation.
+- `babble_retries` and ceiling rerolls are skipped in streaming mode because already-emitted audio frames cannot be retracted.
+- `encode_reference_only=true` is only supported in `offline` mode.
+
 ## Not yet ported
 
 - CAM++ speaker encoder — pass `speaker_embedding_file`.
 - Reference denoiser used at enrollment by the Python engine.
-- Streaming; the enrollment denoiser.
 
 ## Credits
 

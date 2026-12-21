@@ -16,6 +16,10 @@ int main() try {
     using engine::models::inflect_v2::apply_inflect_v2_edge_fade;
 
     engine::test::require_eq(
+        InflectV2Frontend::normalize("When the train arrived... everyone on the platform began to cheer."),
+        std::string("When the train arrived. . . everyone on the platform began to cheer."),
+        "Inflect inserts a space after each adjacent punctuation mark");
+    engine::test::require_eq(
         InflectV2Frontend::normalize(
             "Dr. Smith paid $12.50 on 3/4/2026 at 9:05 PM."),
         std::string(
@@ -37,6 +41,10 @@ int main() try {
         std::string(
             "en ay ess ay uses ar tee ex fifty ninety and you ess bee see."),
         "acronym and pronunciation override normalization");
+
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("  “Hello”\u00a0\tworld ! "),
+        std::string("\"Hello\" world!"), "quotes and Unicode whitespace");
 
     const std::string phoneme_golden =
         std::string("h") + "\xC9\x99" + "l" + "\xCB\x88" + "o" +

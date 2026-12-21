@@ -2,15 +2,16 @@
 
 #include "engine/community_models/granite5asr/encoder.h"
 #include "engine/framework/decoders/ctc_host_decoder.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/io/text.h"
 #include "engine/framework/runtime/session.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -140,7 +141,7 @@ inline bool leading_symbol(uint32_t code) {
         return true;
     }
     return (code >= 0x2018 && code <= 0x201F) ||
-        (code >= 0x20A0 && code <= 0x20CF) ||
+        text::currency_symbols_block.contains(code) ||
         (code >= 0x300C && code <= 0x300F);
 }
 
@@ -152,42 +153,22 @@ inline bool punctuation_only_piece(const std::string & text) {
     bool saw_leading = false;
     size_t index = 0;
     while (index < text.size()) {
-        const auto lead = static_cast<unsigned char>(text[index]);
-        uint32_t code = 0;
-        size_t width = 1;
-        if (lead < 0x80) {
-            code = lead;
-        } else if ((lead & 0xE0) == 0xC0 && index + 1 < text.size()) {
-            code = (lead & 0x1F) << 6 | (static_cast<unsigned char>(text[index + 1]) & 0x3F);
-            width = 2;
-        } else if ((lead & 0xF0) == 0xE0 && index + 2 < text.size()) {
-            code = (lead & 0x0F) << 12 |
-                (static_cast<unsigned char>(text[index + 1]) & 0x3F) << 6 |
-                (static_cast<unsigned char>(text[index + 2]) & 0x3F);
-            width = 3;
-        } else if ((lead & 0xF8) == 0xF0 && index + 3 < text.size()) {
-            code = (lead & 0x07) << 18 |
-                (static_cast<unsigned char>(text[index + 1]) & 0x3F) << 12 |
-                (static_cast<unsigned char>(text[index + 2]) & 0x3F) << 6 |
-                (static_cast<unsigned char>(text[index + 3]) & 0x3F);
-            width = 4;
-        } else {
-            return false;
-        }
+        char32_t code;
+        const auto width = text::try_decode_first(std::string_view(text).substr(index), code);
+        if (!width) return false;
         index += width;
         if (code == ' ' || code == '\t') {
             continue;
         }
-        const bool ascii_word = code < 128 &&
-            (std::isalnum(static_cast<unsigned char>(code)) || code == '\'');
+        const bool ascii_word = text::is_ascii_alnum(code) || code == '\'';
         const bool letter =
             (code >= 0x00C0 && code <= 0x024F) ||
-            (code >= 0x3040 && code <= 0x30FF) ||
+            text::kana.contains(code) ||
             (code >= 0x3400 && code <= 0x9FFF) ||
-            (code >= 0xAC00 && code <= 0xD7AF) ||
-            (code >= 0xFF10 && code <= 0xFF19) ||
-            (code >= 0xFF21 && code <= 0xFF3A) ||
-            (code >= 0xFF41 && code <= 0xFF5A);
+            text::hangul_syllables_block.contains(code) ||
+            text::fullwidth_digits.contains(code) ||
+            text::fullwidth_upper.contains(code) ||
+            text::fullwidth_lower.contains(code);
         if (ascii_word || letter) {
             return false;
         }

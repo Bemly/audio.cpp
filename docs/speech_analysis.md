@@ -4,9 +4,14 @@
 |---|---|---|---|
 | AST AudioSet | `ast_audioset` | `cls` | [Model guide](models/ast_audioset.md) |
 | CED Audio Tagging | `ced` | `cls` | [Model guide](models/ced.md) |
+| Cohere Transcribe 2.0 / Nano | `cohere_asr2` | `align` | [Model guide](models/cohere_asr2.md) |
+| CrisperWhisper | `crisperwhisper` | `align` | [CrisperWhisper alignment](models/crisperwhisper.md) |
 | d1-Omni-2B | `lfm_d1_omni` | `cls` | [Model guide](models/lfm_d1_omni.md) |
+| Earshot 2 VAD | `earshot2_vad` | `vad` | [Model guide](models/earshot2_vad.md) |
 | Earshot VAD | `earshot_vad` | `vad` | [Model guide](models/earshot_vad.md) |
 | FireRed VAD / Stream-VAD | `firered_vad` | `vad` | [Model guide](models/firered_vad.md) |
+| Fish Realtime1-Mini ATD | `fish_atd` | `turn` | [Turn detection](community_models/fish_realtime.md#turn-detection) |
+| GigaAM VAD | `gigaam_vad` | `vad` | [Model guide](models/gigaam_vad.md) |
 | MarbleNet VAD | `marblenet_vad` | `vad` | [MarbleNet VAD](#marblenet-vad) |
 | microWakeWord | `micro_wake_word` | `wake` | [Model guide](models/micro_wake_word.md) |
 | MMS Forced Aligner | `mms_forced_aligner` | `align` | [MMS Forced Aligner](#mms-forced-aligner) |
@@ -14,12 +19,16 @@
 | OpenWakeWord Alexa | `open_wake_word` | `wake` | [Model guide](models/open_wake_word.md) |
 | PulseVAD | `pulsevad` | `vad` | [PulseVAD](models/pulsevad.md) |
 | Qwen3 Forced Aligner | `qwen3_forced_aligner` | `align` | [Qwen3 Forced Aligner](models/qwen3_forced_aligner.md) |
+| Qwen-Audio-Jev Tiny | `qwen_audio_jev` | `cls` | [Model guide](models/qwen_audio_jev.md) |
+| ReDimNet2+ LMFT | `redimnet` | `spk` | [Speaker embeddings](models/speaker_encoders.md) |
 | sherpa-onnx Zipformer KWS | `sherpa_kws` | `wake` | [Model guide](models/sherpa_kws.md) |
 | Silero VAD | `silero_vad` | `vad` | [Silero VAD](#silero-vad) |
+| Smart Turn v3.2 | `smart_turn` | `turn` | [Smart Turn](models/smart_turn.md) |
 | Sortformer Diarization | `sortformer_diar` | `diar` | [Sortformer Diarization](#sortformer-diarization) |
 | Sortformer Diarization v2.1 | `sortformer_diar_v2` | `diar` | [Sortformer Diarization v2.1](#sortformer-diarization-v21) |
+| WeSpeaker ResNet34-LM | `wespeaker` | `spk` | [Speaker embeddings](models/speaker_encoders.md) |
 
-This page covers audio classification, wake-word detection, VAD, diarization, and forced-aligner models. ASR models are documented in [ASR models](asr.md).
+This page covers audio classification, wake-word and turn detection, VAD, diarization, speaker embeddings, and forced alignment. ASR models are documented in [ASR models](asr.md).
 
 Common CLI shape:
 
@@ -212,7 +221,7 @@ unchanged.
 
 The checkpoint is local-use only pending NVIDIA Open Model License
 redistribution approval. Convert it with
-[`tools/community_models/convert_sortformer_v2_1.py`](models/sortformer_diar_v2.md#license-and-local-conversion).
+[`tools/gguf/sortformer_diar_v2/sortformer_diar_v2_convert.py`](models/sortformer_diar_v2.md#license-and-local-conversion).
 
 ```bash
 audiocpp_cli --task diar --family sortformer_diar_v2 --mode streaming \

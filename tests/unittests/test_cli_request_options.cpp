@@ -40,6 +40,25 @@ uint64_t parse_seed(const std::string & value) {
     return *parsed;
 }
 
+void test_memory_saver_levels() {
+    using engine::runtime::MemorySaverLevel;
+    using engine::runtime::parse_memory_saver_level;
+    for (auto value : {"off", "0", "false", "no"})
+        engine::test::require(parse_memory_saver_level(value) == MemorySaverLevel::Off, value);
+    for (auto value : {"balanced", "1", "true", "yes", "on"})
+        engine::test::require(parse_memory_saver_level(value) == MemorySaverLevel::Balanced, value);
+    for (auto value : {"aggressive", "2"})
+        engine::test::require(parse_memory_saver_level(value) == MemorySaverLevel::Aggressive, value);
+    for (auto value : {"", "-1", "3", "2x"}) {
+        try {
+            (void) parse_memory_saver_level(value);
+        } catch (const engine::runtime::InvalidRequestError &) {
+            continue;
+        }
+        throw std::runtime_error(std::string("accepted invalid memory saver level: ") + value);
+    }
+}
+
 void require_seed_rejected(const std::string & value) {
     try {
         (void) parse_seed(value);
@@ -144,6 +163,57 @@ void test_audio_chunk_shortcut_uses_canonical_name() {
     const auto legacy = minitts::cli::build_request_from_cli(3, const_cast<char **>(legacy_argv));
     engine::test::require_eq(legacy.options.at("audio_chunk_seconds"), std::string("5"),
                             "explicit legacy options remain available to model compatibility handling");
+}
+
+void test_duration_entry_points() {
+    using engine::test::require_eq;
+    for (const auto * key : {"duration_sec", "duration_seconds"}) {
+        for (const bool nested : {false, true}) {
+            const std::string field = std::string("\"") + key + "\":30";
+            const auto json = engine::io::json::parse(nested ? "{\"options\":{" + field + "}}" : "{" + field + "}");
+            const auto request = minitts::cli::build_request_from_json(json, ".");
+            require_eq(std::stof(request.options.at(key)), 30.f, "JSON duration alias forwarded");
+        }
+        const std::string option = std::string(key) + "=30";
+        const char * argv[] = {"cli", "--request-option", option.c_str()};
+        const auto request = minitts::cli::build_request_from_cli(3, const_cast<char **>(argv));
+        require_eq(std::stof(request.options.at(key)), 30.f, "CLI duration option forwarded");
+
+        const auto path = std::filesystem::temp_directory_path() / (std::string("duration-alias-") + key + ".yaml");
+        { std::ofstream file(path); file << "request-option: " << option << '\n'; }
+        const auto filename = path.string();
+        const char * yaml_argv[] = {"cli", "--config-file", filename.c_str()};
+        const auto expanded = minitts::cli::expand_cli_args(3, const_cast<char **>(yaml_argv));
+        std::filesystem::remove(path);
+        std::vector<char *> args;
+        for (const auto & arg : expanded) args.push_back(const_cast<char *>(arg.c_str()));
+        const auto configured = minitts::cli::build_request_from_cli(static_cast<int>(args.size()), args.data());
+        require_eq(std::stof(configured.options.at(key)), 30.f, "YAML duration option forwarded");
+    }
+    for (const auto * top : {"duration_sec", "duration_seconds"}) {
+        for (const auto * nested : {"duration_sec", "duration_seconds"}) {
+            for (const auto * number : {"12", "12.5", "0.1"}) {
+                const auto json = engine::io::json::parse(std::string("{\"") + top + "\":" + number +
+                    ",\"options\":{\"" + nested + "\":" + number + "}}");
+                const auto request = minitts::cli::build_request_from_json(json, ".");
+                require_eq(*engine::runtime::parse_float_option(request.options, {"duration_sec", "duration_seconds"}),
+                           std::stof(number), "equal duration aliases use consistent numeric serialization");
+            }
+            bool rejected = false;
+            try {
+                const auto json = engine::io::json::parse(std::string("{\"") + top +
+                    "\":12,\"options\":{\"" + nested + "\":13}}");
+                const auto request = minitts::cli::build_request_from_json(json, ".");
+                (void) engine::runtime::parse_float_option(request.options, {"duration_sec", "duration_seconds"});
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            engine::test::require(rejected, "different duration values remain conflicts");
+        }
+    }
+    const char * argv[] = {"cli", "--duration-seconds", "30"};
+    require_eq(std::stof(minitts::cli::build_request_from_cli(3, const_cast<char **>(argv)).options.at("duration_sec")),
+               30.f, "duration shortcut retains canonical option");
 }
 
 void test_normalized_request_option_aliases() {
@@ -277,6 +347,17 @@ void test_out_format_selects_wav_sample_format() {
         defaults.peak_policy == engine::audio::WavPeakPolicy::HardClip,
         "no --out-format keeps hard clip");
 
+    engine::test::require(defaults.output_gain_db == 0.0F && defaults.limiter.ceiling == 0.995F,
+        "no processing flags preserve historical WAV defaults");
+    const char * processing[] = {"cli", "--output-gain-db", "6", "--peak-policy", "lookahead", "--ceiling-dbfs", "-2"};
+    const auto selected = minitts::cli::audio_output_options_from_cli(7, const_cast<char **>(processing));
+    engine::test::require(selected.output_gain_db == 6.0F && selected.ceiling_dbfs == -2.0F &&
+        selected.peak_policy == engine::audio::WavPeakPolicy::LookaheadLimit, "output processing CLI options");
+    const char * bad_policy[] = {"cli", "--peak-policy", "soft_clip"};
+    bool rejected = false;
+    try { minitts::cli::audio_output_options_from_cli(3, const_cast<char **>(bad_policy)); }
+    catch (const std::runtime_error &) { rejected = true; }
+    engine::test::require(rejected, "unsupported peak policies fail explicitly");
     const char * float_flag[] = {"audiocpp_cli", "--out", "a.wav", "--out-format", "float32"};
     engine::test::require(
         minitts::cli::wav_write_options_from_cli(5, const_cast<char **>(float_flag)).format ==
@@ -863,6 +944,124 @@ void test_config_file_token_used_as_option_value() {
     engine::test::require_eq(expanded.back(), std::string("--config-file"), "config-file token not parsed as option");
 }
 
+void test_cli_backend_device_name_selection_and_yaml_overrides() {
+    auto make_dev = [](std::string reg, std::string opt, int idx, std::string dev_name, std::string desc) {
+        engine::core::BackendDeviceInfo d;
+        d.backend = std::move(reg);
+        d.backend_option = std::move(opt);
+        d.index = idx;
+        d.device_name = std::move(dev_name);
+        d.description = std::move(desc);
+        d.name = d.description;
+        d.type = opt == "cpu" ? "CPU" : "GPU";
+        return d;
+    };
+    const std::vector<engine::core::BackendDeviceInfo> devices = {
+        make_dev("CUDA", "cuda", 0, "CUDA0", "NVIDIA GeForce RTX 5090"),
+        make_dev("Vulkan", "vulkan", 0, "Vulkan0", "NVIDIA GeForce RTX 5090"),
+        make_dev("Vulkan", "vulkan", 1, "Vulkan1", "Intel(R) Arc(TM) A770"),
+        make_dev("CPU", "cpu", 0, "CPU", "CPU"),
+    };
+
+    // Numeric --device behavior remains unchanged.
+    {
+        const char * argv[] = {"audiocpp_cli", "--backend", "vulkan", "--device", "1"};
+        const auto cfg = minitts::cli::parse_backend_config_from_cli(5, const_cast<char **>(argv), 4, &devices);
+        engine::test::require_eq(static_cast<int>(cfg.type), static_cast<int>(engine::core::BackendType::Vulkan), "numeric backend");
+        engine::test::require_eq(cfg.device, 1, "numeric device");
+        engine::test::require_eq(cfg.threads, 4, "threads");
+    }
+
+    // --device-name without --backend resolves both backend and index.
+    {
+        const char * argv[] = {"audiocpp_cli", "--device-name", "Intel"};
+        const auto cfg = minitts::cli::parse_backend_config_from_cli(3, const_cast<char **>(argv), 2, &devices);
+        engine::test::require_eq(static_cast<int>(cfg.type), static_cast<int>(engine::core::BackendType::Vulkan), "inferred vulkan");
+        engine::test::require_eq(cfg.device, 1, "inferred index");
+    }
+
+    // --backend filters --device-name to disambiguate same GPU across CUDA and Vulkan.
+    {
+        const char * argv[] = {"audiocpp_cli", "--backend", "cuda", "--device-name", "RTX 5090"};
+        const auto cfg = minitts::cli::parse_backend_config_from_cli(5, const_cast<char **>(argv), 4, &devices);
+        engine::test::require_eq(static_cast<int>(cfg.type), static_cast<int>(engine::core::BackendType::Cuda), "disambiguated cuda");
+        engine::test::require_eq(cfg.device, 0, "disambiguated index");
+    }
+
+    // Mutual exclusion, dangling flag, and --backend best rejection.
+    for (const auto & bad_args : std::vector<std::vector<const char *>>{
+             {"audiocpp_cli", "--device", "0", "--device-name", "Vulkan1"},
+             {"audiocpp_cli", "--device-name"},
+             {"audiocpp_cli", "--backend", "best", "--device-name", "CPU"},
+             {"audiocpp_cli", "--device-name", "RTX 5090"},
+         }) {
+        bool rejected = false;
+        try {
+            std::vector<char *> mutable_argv;
+            for (const char * arg : bad_args) mutable_argv.push_back(const_cast<char *>(arg));
+            (void) minitts::cli::parse_backend_config_from_cli(
+                static_cast<int>(mutable_argv.size()), mutable_argv.data(), 4, &devices);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        engine::test::require(rejected, "invalid --device-name CLI invocation rejected");
+    }
+
+    // YAML config overrides: CLI --device-name supersedes YAML device, and CLI --device supersedes YAML device-name.
+    const auto temp_dir = std::filesystem::temp_directory_path();
+    const auto yaml_device = temp_dir / "audiocpp_cli_device_override_test.yaml";
+    {
+        std::ofstream out(yaml_device);
+        out << "backend: vulkan\ndevice: 0\n";
+    }
+    {
+        const std::string path_str = yaml_device.string();
+        const char * argv[] = {"audiocpp_cli", "--config-file", path_str.c_str(), "--device-name", "Intel"};
+        const auto expanded = minitts::cli::expand_cli_args(5, const_cast<char **>(argv));
+        std::vector<char *> exp_argv;
+        for (const auto & arg : expanded) exp_argv.push_back(const_cast<char *>(arg.c_str()));
+        const auto cfg = minitts::cli::parse_backend_config_from_cli(
+            static_cast<int>(exp_argv.size()), exp_argv.data(), 4, &devices);
+        engine::test::require_eq(static_cast<int>(cfg.type), static_cast<int>(engine::core::BackendType::Vulkan), "YAML+CLI backend");
+        engine::test::require_eq(cfg.device, 1, "CLI --device-name overrides YAML device");
+    }
+    {
+        std::ofstream out(yaml_device);
+        out << "backend: vulkan\ndevice-name: Intel\n";
+    }
+    {
+        const std::string path_str = yaml_device.string();
+        const char * argv[] = {"audiocpp_cli", "--config-file", path_str.c_str(), "--device", "0"};
+        const auto expanded = minitts::cli::expand_cli_args(5, const_cast<char **>(argv));
+        std::vector<char *> exp_argv;
+        for (const auto & arg : expanded) exp_argv.push_back(const_cast<char *>(arg.c_str()));
+        const auto cfg = minitts::cli::parse_backend_config_from_cli(
+            static_cast<int>(exp_argv.size()), exp_argv.data(), 4, &devices);
+        engine::test::require_eq(static_cast<int>(cfg.type), static_cast<int>(engine::core::BackendType::Vulkan), "YAML+CLI numeric backend");
+        engine::test::require_eq(cfg.device, 0, "CLI --device overrides YAML device-name");
+    }
+    {
+        std::ofstream out(yaml_device);
+        out << "device: 0\ndevice-name: Intel\n";
+    }
+    {
+        const std::string path_str = yaml_device.string();
+        const char * argv[] = {"audiocpp_cli", "--config-file", path_str.c_str()};
+        const auto expanded = minitts::cli::expand_cli_args(3, const_cast<char **>(argv));
+        std::vector<char *> exp_argv;
+        for (const auto & arg : expanded) exp_argv.push_back(const_cast<char *>(arg.c_str()));
+        bool rejected = false;
+        try {
+            (void) minitts::cli::parse_backend_config_from_cli(
+                static_cast<int>(exp_argv.size()), exp_argv.data(), 4, &devices);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        engine::test::require(rejected, "YAML with both device and device-name must be rejected");
+    }
+    std::filesystem::remove(yaml_device);
+}
+
 }  // namespace
 
 int main() {
@@ -871,9 +1070,11 @@ int main() {
     test_float_numbers_keep_json_formatting();
     test_unsafe_integer_numbers_are_not_silently_rounded();
     test_malformed_seeds_are_invalid_requests();
+    test_memory_saver_levels();
     test_random_seed_resolution();
     test_audio_only_language_is_request_option();
     test_audio_chunk_shortcut_uses_canonical_name();
+    test_duration_entry_points();
     test_normalized_request_option_aliases();
     test_out_format_selects_wav_sample_format();
     test_request_json_artifacts();
@@ -884,6 +1085,7 @@ int main() {
     test_cli_key_value_options_override_yaml();
     test_cli_option_aliases_and_load_options_override_yaml();
     test_config_file_token_used_as_option_value();
+    test_cli_backend_device_name_selection_and_yaml_overrides();
     std::cout << "cli_request_options_test passed\n";
     return 0;
 }

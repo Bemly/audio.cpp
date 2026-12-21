@@ -44,6 +44,9 @@ void fill_torch_cuda_randn(
     TorchRandnPrecision precision = TorchRandnPrecision::Float32,
     uint64_t start_index = 0);
 
+// Float32 noise uses the CPU sequence on CPU (at least 16 values) and the CUDA sequence elsewhere.
+std::vector<float> generate_torch_randn(size_t count, uint32_t seed, core::BackendType backend_type);
+
 std::vector<float> generate_torch_cuda_randn(
     size_t count,
     uint64_t seed,
@@ -56,6 +59,15 @@ void fill_torch_cuda_tensor_iterator_randn(
     uint64_t seed,
     uint64_t offset_blocks,
     const TorchCudaSamplingPolicy & policy,
+    TorchRandnPrecision precision = TorchRandnPrecision::Float32);
+
+// Fill an allocated contiguous F32 backend tensor using the same RNG mapping.
+// CUDA fast policy enqueues the existing kernel on this backend's stream, with
+// no temporary device allocation or host round trip. Backend/policy must own
+// the target device. Other backends retain the existing host RNG mathematics.
+void fill_torch_cuda_tensor_iterator_randn(
+    ggml_backend_t backend, const core::TensorValue & output,
+    uint64_t seed, uint64_t offset_blocks, const TorchCudaSamplingPolicy & policy,
     TorchRandnPrecision precision = TorchRandnPrecision::Float32);
 
 std::vector<float> generate_torch_cuda_tensor_iterator_randn(

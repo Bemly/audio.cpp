@@ -1,3 +1,4 @@
+#include "engine/framework/text/codepoints.h"
 #include "engine/community_models/kitten_tts/assets.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/assets/tensor_source.h"
@@ -170,7 +171,7 @@ load_weight_norm_conv1d(engine::core::BackendWeightStore &store, const engine::a
         store.make_from_f32(engine::core::TensorShape::from_dims({out_channels, grouped_in_channels, kernel}),
                             storage_type, apply_weight_norm(g, v, out_channels, grouped_in_channels * kernel));
     if (use_bias) {
-        conv.bias = store.load_tensor(source, prefix + ".bias", vector_storage_type(storage_type), {out_channels});
+        conv.bias = store.load_f32_tensor(source, prefix + ".bias", {out_channels});
     }
     return conv;
 }
@@ -192,7 +193,7 @@ KittenWeights::Conv1dWeights load_conv1d(engine::core::BackendWeightStore &store
     conv.weight =
         store.load_tensor(source, prefix + ".weight", storage_type, {out_channels, in_channels / groups, kernel});
     if (use_bias) {
-        conv.bias = store.load_tensor(source, prefix + ".bias", vector_storage_type(storage_type), {out_channels});
+        conv.bias = store.load_f32_tensor(source, prefix + ".bias", {out_channels});
     }
     return conv;
 }
@@ -220,8 +221,8 @@ load_weight_norm_conv_transpose1d(engine::core::BackendWeightStore &store, const
     std::vector<float> bias_values;
     if (use_bias) {
         bias_values = source.require_f32(prefix + ".bias", {groups == in_channels ? in_channels : out_channels});
-        conv.bias = store.load_tensor(source, prefix + ".bias", vector_storage_type(storage_type),
-                                      {groups == in_channels ? in_channels : out_channels});
+        conv.bias = store.load_f32_tensor(
+            source, prefix + ".bias", {groups == in_channels ? in_channels : out_channels});
     }
     if (groups == in_channels && in_channels == out_channels && grouped_out_channels == 1) {
         // Depthwise convolution reads taps in the opposite order to transposed convolution.
@@ -291,7 +292,7 @@ load_weight_norm_conv_transpose1d(engine::core::BackendWeightStore &store, const
         if (use_bias) {
             phase_conv->bias = store.make_from_f32(
                 engine::core::TensorShape::from_dims({phase_conv->out_channels}),
-                vector_storage_type(storage_type),
+                engine::assets::TensorStorageType::F32,
                 std::move(phase_bias));
         }
         conv.phase_shuffle_conv = std::move(phase_conv);
@@ -752,30 +753,9 @@ std::unordered_map<std::string, int32_t> make_kitten_symbol_vocab() {
                             "ʍχʎʏʑʐʒʔʡʕʢǀǁǂǃˈˌːˑʼʴʰʱʲʷˠˤ˞↓↑→↗↘'̩'ᵻ";
     std::unordered_map<std::string, int32_t> vocab;
     int32_t index = 0;
-    auto add_utf8_symbols = [&vocab, &index](const std::string &text) {
-        for (size_t i = 0; i < text.size();) {
-            const unsigned char lead = static_cast<unsigned char>(text[i]);
-            size_t width = 1;
-            if ((lead & 0xE0u) == 0xC0u) {
-                width = 2;
-            } else if ((lead & 0xF0u) == 0xE0u) {
-                width = 3;
-            } else if ((lead & 0xF8u) == 0xF0u) {
-                width = 4;
-            }
-            if (i + width > text.size()) {
-                throw std::runtime_error("Kitten symbol vocabulary contains truncated UTF-8");
-            }
-            const std::string symbol = text.substr(i, width);
-            vocab[symbol] = index;
-            ++index;
-            i += width;
-        }
-    };
-    add_utf8_symbols("$");
-    add_utf8_symbols(punctuation);
-    add_utf8_symbols(letters);
-    add_utf8_symbols(ipa);
+    for (const auto & symbol : text::split_codepoints("$" + punctuation + letters + ipa)) {
+        vocab[symbol] = index++;
+    }
     return vocab;
 }
 

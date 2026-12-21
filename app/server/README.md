@@ -9,6 +9,7 @@ require the experimental parallel runtime.
 
 - [Quick start: full WebUI](#full-webui-no-config-file)
 - [Quick start: first API request](#configured-api-first-request)
+- [Start a model from command-line arguments](#model-startup-without-a-config-file)
 - [Build and choose a server mode](#build)
 - [Configure models](#config)
 - [Map CLI options to server config](#cli-options-to-server-configuration)
@@ -209,6 +210,9 @@ HTTPS listener; that is a separate frontend extension.
 
 ## Config
 
+`threads` defaults to `4`, matching the CLI, and applies to GGML and OpenMP.
+Set `--threads` or the JSON `threads` field to override it.
+
 For ready-to-edit configs with explained paths, voice-library setup, and complete
 requests, see [server examples](../../examples/server/README.md). They cover
 Qwen3-TTS, BreezeTTS, Kokoro, PocketTTS, YuE2, MiniMax Music3, and Parakeet ASR.
@@ -272,6 +276,7 @@ JSON
 | `task` | The model's documented route, such as `tts`, `clon`, `vdes`, `asr`, or `align`. Capabilities such as voice cloning do not imply an identically named route. |
 | `mode` | `offline` or `streaming`, supported by that model. It selects the session created by the server. |
 | `device` | Optional backend device index for this model. When omitted, the top-level `device` is used. |
+| `device_name` | Optional ggml device name (e.g. `CUDA0`, `Vulkan1`) or unique case-insensitive description substring (e.g. `"Intel"`), resolved against the server's backend. Mutually exclusive with `device`. |
 | `load_options` | Options consumed while loading weights/assets. |
 | `session_options` | Options consumed when creating the reusable session. |
 | `default_request_options` | Defaults for the model's inference requests; request values with the same key override them. |
@@ -305,7 +310,7 @@ individual model entries:
 
 The indices use audio.cpp's backend device order; run the server with
 `--list-devices` to inspect it, or `--list-devices --json` for PCI ids and
-free/total memory in [JSON](../../docs/usage.md#listing-devices). Each model remains wholly on one device: this
+free/total memory in [JSON](../../docs/usage.md#listing-devices). You can also select devices by name with `--device-name` on the command line or `"device_name"` at the top level, on individual model entries, or in `POST /v1/models/load` (mutually exclusive with `device`). Each model remains wholly on one device: this
 setting assigns models independently and does not split one model across GPUs.
 `GET /v1/models` reports the effective `device` for every entry. Dynamic loads
 may also send `device`; when a registered model is reloaded and the field is
@@ -407,10 +412,44 @@ model coverage differ on other backends. `--backend` overrides the config for
 the process, not for an individual HTTP request. Use separate server processes
 on different ports if clients need different backends simultaneously.
 
+### Model startup without a config file
+
+Configure one model directly, with or without the WebUI:
+
+```bash
+build/debug/bin/audiocpp_server --ui --backend cpu --threads 8 \
+  --task tts --family pocket_tts --model /path/pocket-tts-english-bf16.gguf \
+  --voice-ref assets/resources/sample.wav --seed 42 --log
+```
+
+The default model id is the family name (`pocket_tts` here); use `--model-id`
+to choose another. Send text through the UI or an HTTP request's `input` field.
+`--text` is not a server startup option and does not generate speech at startup.
+
+CLI values override config values only for the selected model, merging option
+maps by key rather than replacing them. A single configured model is selected
+automatically; a multi-model config requires `--model-id`:
+
+```bash
+build/debug/bin/audiocpp_server --config server.json --model-id pocket \
+  --session-option pocket_tts.voice_state_cache_slots=2 --seed 42 --log
+```
+
+`--load-option`, `--session-option` and `--request-option` may be repeated.
+Common request flags such as `--language`, `--temperature` and `--max-tokens`
+set default request options. `--voice-ref`, `--reference-text` and `--voice-id`
+set the default voice. Choosing a new voice source replaces the previous default
+voice preset, including its voice-specific options; supply its matching
+`--reference-text` when needed. Named presets remain available unchanged.
+Explicit HTTP request settings override these defaults.
+Relative CLI model/reference paths resolve against the working directory;
+relative paths in the config retain their config-directory resolution.
+Config-only and UI-only startup retain their existing behavior.
+
 ### CLI options to server configuration
 
-Inference CLI flags are not arbitrary server-config fields. Put each model
-option in its documented scope; request options go in `options` on the speech
+The supported startup flags below populate existing model-config fields. Put each model
+option in its documented scope; per-request options go in `options` on the speech
 endpoint, or `request.options` on generic task endpoints.
 
 | Inference CLI | Server config | Per-request override |
@@ -439,7 +478,8 @@ them. The server does not automatically prefix arbitrary keys or translate every
 CLI flag. A key accepted by one family may be rejected or unused by another.
 Use [model-specific docs](../../docs/usage.md#model-docs) and
 [`GET /v1/models?include_params=true`](api.md#get-v1models) for declared request
-controls. That endpoint does not list load/session options.
+controls. Add `include_session_params=true` for declared session options or
+`include_session_options=true` for configured values.
 
 For example, this is the options portion of a BreezeTTS model entry, not a full
 server config:
@@ -574,7 +614,7 @@ See [streaming_example.json](streaming_example.json):
   "port": 8080,
   "backend": "cuda",
   "device": 0,
-  "threads": 1,
+  "threads": 4,
   "lazy_load": true,
   "models": [
     {
@@ -610,12 +650,23 @@ build/debug/bin/audiocpp_server --config server.json --voice-dir /absolute/path/
 
 Use `--no-ui` for API-only operation. Full model-management UI requires the
 [native-manager build](#choose-a-server-mode) and `--ui --ui-management`.
-Run `audiocpp_server --help` for server flags; inference controls belong in the
-model option maps, not as arbitrary server command-line flags.
+Run `audiocpp_server --help` for startup flags. Model-specific controls use
+`--load-option`, `--session-option` or `--request-option` in their documented scope.
 
 Keep `host` at `127.0.0.1` for local access. `0.0.0.0` binds all interfaces;
 clients connect using the server's actual address, not `0.0.0.0`. Do not expose
 model-management and server-file access to an untrusted network.
+
+### Foreground and background operation
+
+The server normally runs in the foreground. Press `Ctrl+C` to request shutdown.
+On Windows, closing the console window also requests shutdown; it does not leave
+the server running. Console-close cleanup is time-limited, so active inference
+may be terminated before it finishes.
+
+To keep the server running independently of the terminal, use an external
+background launcher or service manager. The server has no built-in detached or
+service mode.
 
 ### Unix-domain sockets
 
@@ -783,6 +834,41 @@ The WebUI's browser-saved voice library is separate from this server directory;
 adding a recording in the browser does not itself create a named WAV in
 `voice_dir`.
 
+## API contract and generated reference
+
+[`server_contract.json`](server_contract.json) is the editable OpenAPI 3.1 description of the
+server HTTP API. The generated [API reference](api.md) includes request fields,
+responses, examples and streaming event formats. `GET /openapi.json` returns the
+source JSON embedded in the running binary, even without `--ui`.
+Use `/health` for build identity and `/v1/models?include_params=true` for the
+selected models' declared request options. Add `include_spec=true` for
+the complete resolved model spec, including tasks, languages and capabilities.
+
+When adding or changing an endpoint, update its JSON definition and descriptions,
+then regenerate the checked-in Markdown reference:
+
+```bash
+python -m pip install -r tools/docs/requirements.txt
+python tools/docs/generate_server_api.py
+python tests/server/test_openapi.py
+```
+
+`python tools/docs/generate_server_api.py --check` fails when `api.md` needs
+regeneration. The focused contract CI also validates OpenAPI,
+route coverage, request fields and examples. For real HTTP checks in the ordinary
+server, run:
+
+```bash
+python tests/server/test_openapi.py --server build/debug/bin/audiocpp_server
+```
+
+The HTTP check uses a lazy metadata-only registration and needs no model weights;
+server logs are saved under `build/logs/server-api-contract/http/`. The document
+is maintained documentation, not runtime request validation. Model specs keep
+model options and capabilities; HTTP formats stay here. Optional frontend modules
+and build-dependent management routes are identified in the contract. Normal C++
+builds do not require the documentation dependencies.
+
 ## Endpoints
 
 Choose the endpoint by the result and transport you need. Not every model
@@ -790,12 +876,14 @@ supports every task, mode, or optional output.
 
 | Need | Endpoint | Input / response |
 |---|---|---|
+| Discover the HTTP API | [`GET /openapi.json`](api.md#get-openapijson) | Bundled OpenAPI JSON, available without loading models or enabling the UI. |
 | Check readiness / configured IDs | <a id="get-health"></a>[`GET /health`](api.md#get-health), <a id="get-v1models"></a>[`GET /v1/models`](api.md#get-v1models) | JSON metadata, including the build version and git commit; a registered model may still be unloaded. |
 | Generate speech | <a id="post-v1audiospeech"></a>[`POST /v1/audio/speech`](api.md#post-v1audiospeech) | JSON text and voice controls; WAV by default, or streaming audio/SSE when supported. |
 | Transcribe a recording | <a id="post-v1audiotranscriptions"></a>[`POST /v1/audio/transcriptions`](api.md#post-v1audiotranscriptions) | Server-local WAV path or file upload; text/timing, optionally transcript SSE. |
-| Get timestamps or speaker labels | <a id="post-v1audiotranscriptionsdetails"></a>[`POST /v1/audio/transcriptions/details`](api.md#post-v1audiotranscriptionsdetails) | Same inputs; includes detail arrays the model actually produces. |
+| Get timestamps or speaker labels | <a id="post-v1audiotranscriptionsdetails"></a>[`POST /v1/audio/transcriptions/details`](api.md#post-v1audiotranscriptionsdetails) | Same inputs; includes detail arrays the model actually produces; with `stream=true`, also words, voice activity and segments as SSE events. |
 | Align a known transcript | <a id="post-v1audioalignments"></a>[`POST /v1/audio/alignments`](api.md#post-v1audioalignments) | Multipart WAV, text and model-required language; word alignment. |
 | Transcribe live capture | <a id="post-v1audiotranscriptionslive"></a>[`POST /v1/audio/transcriptions/live`](api.md#post-v1audiotranscriptionslive) | Incremental raw PCM input and SSE output; native full-duplex HTTP client required. |
+| Live capture with timestamps and segments | <a id="post-v1audiotranscriptionslivedetails"></a>[`POST /v1/audio/transcriptions/live/details`](api.md#post-v1audiotranscriptionslivedetails) | Same input as the live route; the events of the streaming details route. |
 | List discoverable voice names | <a id="get-v1audiovoicesmodelid"></a>[`GET /v1/audio/voices`](api.md#get-v1audiovoicesmodelid) | Configured presets, cached IDs and reference-library names, not every embedded model preset. |
 | Run another audio task | <a id="post-v1tasksrun"></a>[`POST /v1/tasks/run`](api.md#post-v1tasksrun) | Generic framework request/result, including separation and enhancement. |
 | Stream a generic task | <a id="post-v1tasksstream"></a>[`POST /v1/tasks/stream`](api.md#post-v1tasksstream) | Generic events; use `stream_format: "sse"` for incremental delivery. |
@@ -889,25 +977,33 @@ need to evaluate the experimental one.
 ### Experimental CORS
 
 CORS is disabled by default. For trusted local browser demos on a different
-origin from the server, enable it explicitly:
+origin from the server, pass an explicit comma-separated origin allowlist (preferred)
+or `"*"`:
 
 ```bash
-build/debug/bin/audiocpp_server --config server.json --cors-origins "*"
+build/debug/bin/audiocpp_server --config server.json \
+  --cors-origins "http://localhost:3000,http://127.0.0.1:5173"
 ```
 
-or add this server-level field to `server.json`:
+or add this server-level field to `server.json` (either a comma-separated string,
+a JSON array of origins, or `"*"`):
 
 ```json
 {
-  "cors_origins": "*"
+  "cors_origins": ["http://localhost:3000", "http://127.0.0.1:5173"]
 }
 ```
 
+Each explicit origin must use `http://` or `https://` with `host[:port]` and no
+path or trailing slash. Whenever CORS is enabled, responses include `Vary: Origin`
+(preserving any existing `Vary` values), and matching origins receive
+`Access-Control-Allow-Origin`.
+
 > [!WARNING]
 > CORS is not authentication. This experimental support is intended for trusted
-> local web apps only. With `"*"`, any browser origin can make cross-origin API
-> requests and consume local CPU/GPU resources. Do not expose the server on an
-> untrusted network.
+> local web apps only. Prefer an explicit origin allowlist over `"*"`: with `"*"`,
+> any browser origin can make cross-origin API requests and consume local CPU/GPU
+> resources. Do not expose the server on an untrusted network.
 
 ### Experimental parallel model slots
 
@@ -936,8 +1032,8 @@ one also uses the new scheduler and session pool. Slot count never selects the
 runtime. The requested count must fit the model's advertised parallel capacity;
 the common framework retains capacity one unless the model explicitly supports
 more. Increasing `slots` does not automatically enable concurrency for a model.
-The default HTTP listener in this mode owns its request workers, interrupts
-socket I/O on shutdown, and joins workers before destroying the runtime. Active
+Both built-in HTTP listeners own their request workers, interrupt
+socket I/O on shutdown, and join workers before destroying the runtime. Active
 GPU work must still finish. Custom frontend listeners own their shutdown/drain
 behavior through the existing frontend interface.
 
@@ -977,3 +1073,21 @@ when teardown starts; unload completes when resources have been destroyed, and
 physical-memory guards still apply. Registry lookup/snapshot locks never span
 model admission or metadata waits. See the
 [behavior contract](../../docs/maintainers/parallel_server_behavior_contract.md).
+
+## Offline audio output gain and limiting
+
+For complete `/v1/audio/speech` WAV or JSON responses, configure
+`output_gain_db` (default `0`), `peak_policy` (`hard_clip`, the default, or
+`lookahead`), and `ceiling_dbfs` (default `-1`). Gain is applied before the
+existing lookahead limiter and final encoding. With default settings, processing
+is bypassed and output is unchanged.
+
+Set these fields at the root of `server.json` for defaults, or inside a model
+entry for an override. Explicit `--output-gain-db`, `--peak-policy`, and
+`--ceiling-dbfs` command-line fields override configuration fields. The same
+flags control non-streaming CLI WAV output.
+
+This processing supports complete responses only. Active gain or lookahead
+limiting rejects streaming speech requests and streaming CLI output explicitly.
+Generic task and recipe outputs remain unchanged. A streaming model can still
+use these controls when returning a complete speech response.

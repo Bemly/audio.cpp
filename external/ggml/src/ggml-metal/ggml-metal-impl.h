@@ -39,6 +39,9 @@
 #define N_R0_Q8_0 2
 #define N_SG_Q8_0 4
 
+#define N_R0_FP8 2
+#define N_SG_FP8 4
+
 #define N_R0_MXFP4 2
 #define N_SG_MXFP4 2
 
@@ -104,6 +107,7 @@
 #define FC_CONV_2D_IMPLICIT            1700
 #define FC_SSM_SCAN_MAMBA1             1800
 #define FC_FLASH_ATTN_EXT_AMD          1900
+#define FC_CONV_3D_IMPLICIT            2000
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8

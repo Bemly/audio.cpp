@@ -54,7 +54,13 @@ struct EngineConfig {
     int64_t cache_slots = 8;
     int64_t read_threads = 1;
     std::vector<size_t> cpu_layers;
+    // Resident CPU layers view their native expert banks in the GGUF's mapping instead of copying them into memory.
+    bool map_cpu_experts = false;
     PolicyConfig policies;
+    int64_t host_cache_slots = 0;
+    // Pinned staged experts: a step needing more experts than the cache holds uploads the next group into one half
+    // of the cache while the other half computes. False keeps whole-cache groups in strict upload/compute turns.
+    bool overlap_prefill = true;
 };
 enum class ProjectionRole { Up, Gate, Down };
 struct ExpertTensorBinding {
@@ -98,6 +104,7 @@ struct ExpertStatistics {
     uint64_t bytes_read = 0, expert_loads = 0, cache_hits = 0;
     size_t buffer_bytes = 0, host_buffer_bytes = 0;
     double read_ms = 0, upload_ms = 0, stage_ms = 0;
+    uint64_t host_hits = 0, host_misses = 0, host_evictions = 0;
 };
 
 class MoeEngine {

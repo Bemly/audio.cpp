@@ -2,10 +2,14 @@
 #include "engine/framework/text/espeak_data.h"
 #include "engine/framework/io/dynamic_library.h"
 
+#include "engine/framework/text/codepoints.h"
+
+#include <array>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #ifdef AUDIOCPP_STATIC_ESPEAK
 #include <espeak-ng/speak_lib.h>
 #if defined(__APPLE__)
@@ -50,6 +54,8 @@ struct Runtime {
     int (*terminate)() = nullptr;
     bool initialized = false;
     std::filesystem::path library_path, data_path;
+    // Candidate list the active voice was selected from; empty when none is.
+    std::vector<std::string> selected_voices;
 
     ~Runtime() {
         if (initialized) terminate();
@@ -165,7 +171,7 @@ EspeakPhonemizer::EspeakPhonemizer(std::filesystem::path library,
     if (voices_.empty()) throw std::invalid_argument("eSpeak-ng requires at least one voice candidate");
     for (const auto & voice : voices_)
         if (voice.empty()) throw std::invalid_argument("eSpeak-ng voice candidates must not be empty");
-    phonemize("", 2); // Preserve eager validation without retaining a voice globally.
+    phonemize("", 2); // Validate the library, data and voice eagerly.
 }
 
 std::string EspeakPhonemizer::phonemize(const std::string & text, int mode,
@@ -179,11 +185,16 @@ std::string EspeakPhonemizer::phonemize(const std::string & text, int mode,
         state.runtime = std::move(runtime);
     }
     auto & runtime = *state.runtime;
-    bool selected = false;
-    for (const auto & voice : voices_) {
-        if (runtime.voice(voice.c_str()) == 0) { selected = true; break; }
+    // Selecting a voice reloads it, which costs far more than phonemizing a
+    // short clause, so only select when the last caller wanted another one.
+    if (runtime.selected_voices != voices_) {
+        runtime.selected_voices.clear();
+        for (const auto & voice : voices_) {
+            if (runtime.voice(voice.c_str()) == 0) { runtime.selected_voices = voices_; break; }
+        }
+        if (runtime.selected_voices.empty())
+            throw std::runtime_error("eSpeak-ng has no voice matching '" + voices_.front() + "'");
     }
-    if (!selected) throw std::runtime_error("eSpeak-ng has no voice matching '" + voices_.front() + "'");
     std::string out;
     const void * cursor = text.c_str();
     while (cursor && *static_cast<const char *>(cursor)) {
@@ -195,5 +206,155 @@ std::string EspeakPhonemizer::phonemize(const std::string & text, int mode,
         if (cursor == previous) throw std::runtime_error("eSpeak-ng did not advance the input cursor");
     }
     return out;
+}
+
+std::string EspeakPhonemizer::phonemize(const std::string & text, const EspeakOptions & options) const {
+    // Byte scanning must never classify a UTF-8 continuation byte as whitespace.
+    constexpr auto ascii_space = [](unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    std::array<bool, 256> marks{};
+    const bool restore_clause_terminators = options.punctuation_mode == EspeakPunctuation::RestoreClauseTerminators;
+    constexpr std::string_view ellipsis = u8"\u2026";
+    std::vector<engine::text::CodepointSpan> punctuation;
+    if (restore_clause_terminators) {
+        for (unsigned char c : std::string_view(".,!?;:")) marks[c] = true;
+        marks[static_cast<unsigned char>(ellipsis.front())] = true;
+    } else {
+        punctuation = engine::text::codepoint_spans(options.punctuation);
+        for (const auto & mark : punctuation) marks[static_cast<unsigned char>(mark.text.front())] = true;
+    }
+    const auto mark_width = [&](size_t i) -> size_t {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (!marks[c]) return 0;
+        if (c < 128) return 1;
+        if (restore_clause_terminators) return text.compare(i, ellipsis.size(), ellipsis) == 0 ? ellipsis.size() : 0;
+        for (const auto & mark : punctuation)
+            if (text.compare(i, mark.text.size(), mark.text) == 0) return mark.text.size();
+        return 0;
+    };
+    if (options.ipa == EspeakIpa::Tied && options.tie > 0xffff)
+        throw std::invalid_argument("eSpeak tie must fit in 16 bits");
+    const int mode = options.ipa == EspeakIpa::Tied
+        ? 2 | (1 << 7) | (static_cast<int>(options.tie) << 8) : 2 | ('_' << 8);
+    std::string out;
+    out.reserve(text.size());
+    bool attach_initial = false;
+    const auto append_ipa = [&](const std::string & chunk) {
+        const auto raw = phonemize(chunk, mode);
+        if (options.spacing == EspeakSpacing::SeparateFollowing && !out.empty() && out.back() != ' ' &&
+            !attach_initial) out += ' ';
+        const auto start = out.size();
+        bool space = false;
+        bool boundary = !out.empty();
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const auto c = static_cast<unsigned char>(raw[i]);
+            if (c == '_') {
+                boundary = !out.empty();
+                continue;
+            }
+            if (!options.keep_stress && c == 0xcb &&
+                (raw.compare(i, 2, u8"\u02c8") == 0 || raw.compare(i, 2, u8"\u02cc") == 0)) {
+                ++i; // IPA primary and secondary stress.
+                continue;
+            }
+            if (options.remove_language_flags && c == '(') {
+                const auto end = raw.find(')', i + 1);
+                if (end != std::string::npos && end > i + 1) {
+                    i = end;
+                    continue;
+                }
+            }
+            if (ascii_space(c)) {
+                space = out.size() > start;
+                continue;
+            }
+            if (space) out += options.word_separator;
+            else if (boundary) out += options.phone_separator;
+            boundary = false;
+            space = false;
+            out += raw[i];
+        }
+    };
+
+    // Emit marked runs in place. Keep ordinary inter-word spaces inside the
+    // same eSpeak call so pronunciation retains its sentence context.
+    std::string clause;
+    size_t begin = 0;
+    for (size_t i = 0; i < text.size();) {
+        const auto width = mark_width(i);
+        if (!width) {
+            ++i;
+            continue;
+        }
+        if (restore_clause_terminators) {
+            // Treat a mark run as a boundary only before whitespace or at the end of the input.
+            size_t end = i + width;
+            while (end < text.size()) {
+                const auto next = mark_width(end);
+                if (!next) break;
+                end += next;
+            }
+            if (end < text.size()) {
+                const auto byte = static_cast<unsigned char>(text[end]);
+                const auto cp = byte < 128 ? byte : engine::text::first_codepoint(std::string_view(text).substr(end));
+                if (!engine::text::is_unicode_whitespace(cp) || cp == 0xa0 || cp == 0x202f) {
+                    i = end;
+                    continue;
+                }
+            }
+            if (i > begin) append_ipa(clause.assign(text, begin, i - begin));
+            const char mark = text[i];
+            if (width == 1 && (mark != '.' || end == i + 1)) out += mark;
+            if (mark == ',' || mark == ':' || mark == ';') out += ' ';
+            begin = i = end;
+            continue;
+        }
+        size_t first = i;
+        while (first > begin && ascii_space(text[first - 1])) --first;
+        if (first > begin) append_ipa(text.substr(begin, first - begin));
+        if (!options.phone_separator.empty()) {
+            if (!out.empty()) out += options.phone_separator;
+            out.append(text, i, width);
+            i += width;
+            while (i < text.size() && ascii_space(text[i])) ++i;
+            begin = i;
+            continue;
+        }
+        attach_initial = i == 0 && options.attached_initial_marks.find(std::string_view(text).substr(i, width))
+            != std::string_view::npos;
+        i += width;
+        while (i < text.size()) {
+            if (ascii_space(text[i])) ++i;
+            else if (const auto next = mark_width(i)) {
+                attach_initial = false;
+                i += next;
+            }
+            else break;
+        }
+        out.append(text, first, i - first);
+        begin = i;
+    }
+    if (begin == 0) append_ipa(text);
+    else if (begin < text.size()) append_ipa(text.substr(begin));
+    if (!restore_clause_terminators) {
+        while (!out.empty() && ascii_space(out.back())) out.pop_back();
+    }
+    return out;
+}
+
+std::string syllabic_to_schwa(std::string ipa) {
+    if (ipa.find(u8"\u0329") == std::string::npos) return ipa;
+    auto symbols = text::utf8_to_utf32(ipa);
+    size_t written = 0;
+    for (const auto cp : symbols) {
+        if (cp != U'\u0329') {
+            symbols[written++] = cp;
+        } else if (written && !text::is_extended_whitespace(symbols[written - 1])) {
+            const auto consonant = symbols[written - 1];
+            symbols[written - 1] = U'\u1d4a';
+            symbols[written++] = consonant;
+        }
+    }
+    symbols.resize(written);
+    return text::utf32_to_utf8(symbols);
 }
 } // namespace engine::audio

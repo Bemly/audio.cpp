@@ -47,13 +47,11 @@ RUN cmake -S . -B build \
         -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON \
         -DAUDIOCPP_VERSION="${AUDIOCPP_VERSION}" \
         -DENGINE_BUILD_EXAMPLES=OFF \
-        -DENGINE_BUILD_TESTS=OFF \
-        -DENGINE_BUILD_WARMBENCH=OFF && \
+        -DENGINE_BUILD_TESTS=OFF && \
     cmake --build build --parallel $(nproc) \
         --target audiocpp_cli \
         --target audiocpp_server \
-        --target audiocpp_model_manager \
-        --target model_perf
+        --target audiocpp_model_manager
 
 # Collect shared libraries
 RUN mkdir -p /app/lib && \
@@ -61,8 +59,7 @@ RUN mkdir -p /app/lib && \
 
 # Collect binaries + multiplexer into /app/full
 RUN mkdir -p /app/full && \
-    cp build/bin/audiocpp_cli build/bin/audiocpp_server build/bin/audiocpp_model_manager \
-       build/bin/model_perf /app/full/ && \
+    cp build/bin/audiocpp_cli build/bin/audiocpp_server build/bin/audiocpp_model_manager /app/full/ && \
     cp .devops/entrypoint.sh /app/full/entrypoint.sh && \
     chmod +x /app/full/entrypoint.sh
 
@@ -98,8 +95,8 @@ COPY --from=build /app/lib/ /app
 
 WORKDIR /app
 
-# ── FULL: All binaries + entrypoint.sh multiplexer ────────────────────────────
-FROM base AS full
+# ── FULL-COMMON: Shared binaries + entrypoint.sh multiplexer ──────────────────
+FROM base AS full-common
 
 COPY --from=build /app/full /app
 COPY model_specs/ /app/model_specs/
@@ -107,6 +104,23 @@ COPY tools/model_manager_v2.py /app/tools/model_manager_v2.py
 
 RUN mkdir -p /app/models && chown ubuntu:ubuntu /app/models
 
+ENTRYPOINT ["/app/entrypoint.sh"]
+
+# ── FULL-ESPEAK: Opt-in image with GPL-3.0 eSpeak-ng runtime + data ───────────
+FROM full-common AS full-espeak
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libespeak-ng1 espeak-ng-data && \
+    apt-get autoremove -y && \
+    apt-get clean -y && \
+    rm -rf /tmp/* /var/tmp/* && \
+    find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete && \
+    find /var/cache -type f -delete
+
 USER ubuntu
 
-ENTRYPOINT ["/app/entrypoint.sh"]
+# ── FULL: Default image without eSpeak-ng ─────────────────────────────────────
+FROM full-common AS full
+
+USER ubuntu

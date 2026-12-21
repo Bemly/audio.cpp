@@ -400,6 +400,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_FP8_E4M3] = {
+        .from_float               = quantize_row_fp8_e4m3,
+        .vec_dot                  = ggml_vec_dot_fp8_e4m3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_TQ2_0] = {
         .from_float               = quantize_row_tq2_0,
         .vec_dot                  = ggml_vec_dot_tq2_0_q8_K,
@@ -520,6 +526,12 @@ static inline void ggml_thread_cpu_relax(void) {
 #elif defined(__x86_64__)
 static inline void ggml_thread_cpu_relax(void) {
     _mm_pause();
+}
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+// MSVC defines _M_X64 / _M_IX86, not __x86_64__, so MSVC builds took the empty
+// fallback below and spun without `pause`. YieldProcessor() emits `pause`.
+static inline void ggml_thread_cpu_relax(void) {
+    YieldProcessor();
 }
 #elif defined(__riscv)
 static inline void ggml_thread_cpu_relax(void) {

@@ -2,6 +2,7 @@
 
 #include "engine/community_models/sense_asr/types.h"
 #include "engine/framework/decoders/ctc_host_decoder.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/runtime/session.h"
 
 #include <algorithm>
@@ -16,50 +17,15 @@ namespace engine::community_models::sense_asr {
 
 inline constexpr std::string_view kWordBoundary = "\xe2\x96\x81";
 
-// The first code point of a UTF-8 string, or 0 when it is empty or invalid.
-inline uint32_t first_code_point(const std::string &text) {
-  if (text.empty()) {
-    return 0;
-  }
-  const auto *bytes = reinterpret_cast<const unsigned char *>(text.data());
-  const unsigned char lead = bytes[0];
-  int length = 0;
-  uint32_t value = 0;
-  if (lead < 0x80) {
-    return lead;
-  } else if ((lead & 0xE0) == 0xC0) {
-    length = 2;
-    value = lead & 0x1F;
-  } else if ((lead & 0xF0) == 0xE0) {
-    length = 3;
-    value = lead & 0x0F;
-  } else if ((lead & 0xF8) == 0xF0) {
-    length = 4;
-    value = lead & 0x07;
-  } else {
-    return 0;
-  }
-  if (text.size() < static_cast<size_t>(length)) {
-    return 0;
-  }
-  for (int i = 1; i < length; ++i) {
-    if ((bytes[i] & 0xC0) != 0x80) {
-      return 0;
-    }
-    value = (value << 6) | (bytes[i] & 0x3F);
-  }
-  return value;
-}
-
 // Scripts written without spaces between words: every token is its own
 // timed unit, as SenseVoice's tokens there are single characters.
 inline bool unspaced_script(uint32_t cp) {
-  return (cp >= 0x3040 && cp <= 0x30FF) ||   // Hiragana, Katakana
-         (cp >= 0x3400 && cp <= 0x4DBF) ||   // CJK Extension A
-         (cp >= 0x4E00 && cp <= 0x9FFF) ||   // CJK Unified Ideographs
-         (cp >= 0xF900 && cp <= 0xFAFF) ||   // CJK Compatibility Ideographs
+  return text::kana.contains(cp) ||
+         text::cjk_extension_a_block.contains(cp) ||
+         text::cjk_unified_ideographs_block.contains(cp) ||
+         text::cjk_compatibility_ideographs_block.contains(cp) ||
          (cp >= 0x20000 && cp <= 0x3134F) || // CJK Extensions B-G
-         (cp >= 0x0E00 && cp <= 0x0E7F);     // Thai
+         text::thai_block.contains(cp);     // Thai
 }
 
 // Punctuation carries no timing of its own; it joins the preceding word.
@@ -67,7 +33,7 @@ inline bool punctuation(uint32_t cp) {
   return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
          (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E) ||
          (cp >= 0x2010 && cp <= 0x205E) || // General Punctuation
-         (cp >= 0x3000 && cp <= 0x303F) || // CJK Symbols and Punctuation
+         text::cjk_symbols_and_punctuation_block.contains(cp) ||
          (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
          (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65);
 }
@@ -100,7 +66,8 @@ group_words(const std::vector<decoders::CtcTokenSpan> &spans,
     }
     const int64_t start = std::max<int64_t>(0, span.start_frame - prefix_frames);
     const int64_t end = std::max<int64_t>(start + 1, span.end_frame - prefix_frames);
-    const uint32_t cp = first_code_point(piece);
+    char32_t cp = 0;
+    text::try_decode_first(piece, cp);
     if (punctuation(cp)) {
       // An open word stays open, so "I" "'" "ve" or "e" "-" "mail" stay one
       // word; the next boundary marker still ends it.

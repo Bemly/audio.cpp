@@ -87,6 +87,42 @@ public:
             };
             return response;
         }
+        if (request.path == "/test/binary-response") {
+            minitts::server::HttpResponse response;
+            response.status = 200;
+            response.content_type = "application/octet-stream";
+            response.headers["X-Test-Header"] = "preserved";
+            response.body.resize(256 * 1024);
+            for (size_t i = 0; i < response.body.size(); ++i) {
+                response.body[i] = static_cast<char>((i * 31) & 0xff);
+            }
+            return response;
+        }
+        if (request.path == "/test/empty-response") {
+            minitts::server::HttpResponse response;
+            response.status = 204;
+            response.content_type = "text/plain";
+            return response;
+        }
+        if (request.path == "/test/chunked-binary") {
+            minitts::server::HttpResponse response;
+            response.status = 200;
+            response.content_type = "application/octet-stream";
+            response.stream_body = [](minitts::server::HttpStreamWriter & writer) {
+                writer.write("");
+                writer.write("hello");
+                std::string bin(1024, '\0');
+                for (size_t i = 0; i < bin.size(); ++i) {
+                    bin[i] = static_cast<char>((i * 7) & 0xff);
+                }
+                writer.write(bin);
+                writer.write("!");
+            };
+            return response;
+        }
+        if (request.path == "/test/throw") {
+            throw std::runtime_error("controlled handler error");
+        }
         if (request.body_stream == nullptr) {
             return minitts::server::json_response(
                 "{\"stream\":false,\"buffered\":" + std::to_string(request.body.size()) + "}");
@@ -234,19 +270,23 @@ std::string headers_with_encoding(const char * path, const std::string & encodin
 // Sends `body` as one chunk per entry and returns the server's reply.
 std::string round_trip(const std::vector<std::string> & chunks, bool terminate = true,
                        const char * path = kLivePath, const std::string & raw_tail = {}) {
-    const socket_t handle = connect_to_server();
-    send_raw(handle, headers_for(path, true));
+    std::string request = headers_for(path, true);
     for (const auto & piece : chunks) {
         std::ostringstream frame;
         frame << std::hex << piece.size() << "\r\n" << piece << "\r\n";
-        send_raw(handle, frame.str());
+        request += frame.str();
     }
     if (!raw_tail.empty()) {
-        send_raw(handle, raw_tail);
+        request += raw_tail;
     }
     if (terminate) {
-        send_raw(handle, "0\r\n\r\n");
-    } else {
+        request += "0\r\n\r\n";
+    }
+    // Invalid fixtures can be rejected before the body finishes arriving.
+    // Submit the complete fixture before reading its specific error response.
+    const socket_t handle = connect_to_server();
+    send_raw(handle, request);
+    if (!terminate) {
 #ifdef _WIN32
         shutdown(handle, SD_SEND);
 #else
@@ -324,7 +364,7 @@ int main(int argc, char ** argv) {
     }
 #endif
     const std::string host = unix_path.empty() ? "127.0.0.1" : "unix:" + unix_path;
-#if defined(AUDIOCPP_TEST_PARALLEL_HTTP) && defined(SIGPIPE)
+#if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 #ifdef _WIN32
@@ -357,6 +397,69 @@ int main(int argc, char ** argv) {
             "stream response lost an event: " + reply);
         require(reply.size() >= 5 && reply.substr(reply.size() - 5) == "0\r\n\r\n",
             "chunked stream did not terminate correctly");
+    }
+
+    // Large non-streaming binary response (with embedded NUL bytes) must arrive
+    // byte-identical with accurate Content-Length and custom headers preserved.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/binary-response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "binary response missing header terminator");
+        const std::string headers = reply.substr(0, sep);
+        const std::string body = reply.substr(sep + 4);
+        require(contains(headers, "HTTP/1.1 200 OK"), "binary response status wrong: " + headers);
+        require(contains(headers, "Content-Length: 262144"), "binary response Content-Length wrong: " + headers);
+        require(contains(headers, "X-Test-Header: preserved"), "binary response lost custom header");
+        require(body.size() == 256 * 1024, "binary response body size mismatch");
+        for (size_t i = 0; i < body.size(); ++i) {
+            require(body[i] == static_cast<char>((i * 31) & 0xff),
+                    "binary response byte mismatch at offset " + std::to_string(i));
+        }
+    }
+
+    // Empty non-streaming response (204 No Content).
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/empty-response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "empty response missing header terminator");
+        require(contains(reply.substr(0, sep), "HTTP/1.1 204 No Content"), "empty response status wrong");
+        require(contains(reply.substr(0, sep), "Content-Length: 0"), "empty response Content-Length wrong");
+        require(reply.size() == sep + 4, "empty response unexpectedly had body bytes");
+    }
+
+    // Chunked streaming response with empty, ASCII, and 1024-byte (0x400) binary
+    // chunks must emit exact hex chunk framing and preserve embedded NUL bytes.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/chunked-binary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != std::string::npos, "chunked binary response missing header terminator");
+        require(contains(reply.substr(0, sep), "Transfer-Encoding: chunked"),
+                "chunked binary response missing Transfer-Encoding");
+        std::string expected = "5\r\nhello\r\n400\r\n";
+        for (size_t i = 0; i < 1024; ++i) {
+            expected.push_back(static_cast<char>((i * 7) & 0xff));
+        }
+        expected += "\r\n1\r\n!\r\n0\r\n\r\n";
+        require(reply.substr(sep + 4) == expected, "chunked binary framing mismatch");
+    }
+
+    // Handler exception must serialize a 500 error response cleanly.
+    {
+        const auto handle = connect_to_server();
+        send_raw(handle, "GET /test/throw HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "HTTP/1.1 500 Internal Server Error"), "throw response status wrong: " + reply);
+        require(contains(reply, "controlled handler error"), "throw response body missing error message: " + reply);
     }
 
     // A body split into several chunks must arrive byte-identical and complete.
@@ -493,8 +596,7 @@ int main(int argc, char ** argv) {
     // incremental path rather than accept it.
     for (const std::string encoding : {"notchunked", "chunked-garbage", "gzip, chunked"}) {
         const socket_t handle = connect_to_server();
-        send_raw(handle, headers_with_encoding(kLivePath, encoding));
-        send_raw(handle, "4\r\nabcd\r\n0\r\n\r\n");
+        send_raw(handle, headers_with_encoding(kLivePath, encoding) + "4\r\nabcd\r\n0\r\n\r\n");
         const std::string reply = read_reply(handle);
         close_socket(handle);
         require(contains(reply, "\"stream\":false"),
@@ -510,13 +612,148 @@ int main(int argc, char ** argv) {
         send_raw(handle,
                  std::string("POST ") + kLivePath +
                      " HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: gzip\r\n"
-                     "Transfer-Encoding: chunked\r\n\r\n");
-        send_raw(handle, "4\r\nabcd\r\n0\r\n\r\n");
+                     "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n");
         const std::string reply = read_reply(handle);
         close_socket(handle);
         require(contains(reply, "\"stream\":false"),
                 "a transfer-coding chain split across header lines must not select the "
                 "incremental path: " + reply);
+    }
+
+    // Conflicting Content-Length headers must be rejected (RFC 9112 §6.3), while
+    // identical duplicate Content-Length headers remain valid.
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 4\r\nContent-Length: 10\r\n\r\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "conflicting Content-Length headers"),
+                "conflicting Content-Length headers must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 4\r\nContent-Length: 4\r\n\r\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "200 OK") && contains(reply, "\"buffered\":4"),
+                "identical duplicate Content-Length headers should succeed: " + reply);
+    }
+
+    // Client-side framing errors must return 4xx (not 500 Internal Server Error).
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle, "INVALID_REQUEST_LINE\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid HTTP request line"),
+                "invalid HTTP request line must return 400 Bad Request: " + reply);
+    }
+    for (const char * bad_cl : {"abc", "-5"}) {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 std::string("POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\nContent-Length: ") +
+                 bad_cl + "\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid Content-Length header"),
+                std::string("invalid Content-Length '") + bad_cl + "' must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Content-Length: 999999999999\r\n\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "413 Payload Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "request body exceeds the maximum"),
+                "oversize Content-Length must return 413 Payload Too Large: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        std::string huge_header = "GET /health HTTP/1.1\r\nHost: test\r\nX-Pad: ";
+        huge_header.append(1024 * 1024 + 64, 'a');
+        send_raw(handle, huge_header);
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "431 Request Header Fields Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "HTTP headers exceed 1 MiB"),
+                "oversize headers must return 431 Request Header Fields Too Large: " + reply);
+    }
+
+    // Buffered chunked framing/size errors must also return 4xx (not 500).
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\nzz\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "invalid chunk size"),
+                "invalid chunk size must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n4\r\nabcdXX");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "not terminated by CRLF"),
+                "missing chunk CRLF must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n" + std::string(9000, 'a') + "\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "400 Bad Request") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "oversized chunk header"),
+                "oversized chunk header must return 400 Bad Request: " + reply);
+    }
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle,
+                 "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n100000000\r\n");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "413 Payload Too Large") &&
+                contains(reply, "invalid_request_error") &&
+                contains(reply, "chunk size exceeds the maximum"),
+                "oversized chunk size must return 413 Payload Too Large: " + reply);
+    }
+
+    // A header terminator (\r\n\r\n) split across separate receives must still be
+    // found by the incremental header scan.
+    {
+        const socket_t handle = connect_to_server();
+        send_raw(handle, "POST /v1/audio/speech HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r");
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        send_raw(handle, "\nabcd");
+        const std::string reply = read_reply(handle);
+        close_socket(handle);
+        require(contains(reply, "200 OK") && contains(reply, "\"buffered\":4"),
+                "split header terminator should parse cleanly: " + reply);
     }
 
     // A chunk header line past the cap must be rejected, including when its

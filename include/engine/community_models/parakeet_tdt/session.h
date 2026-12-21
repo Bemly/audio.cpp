@@ -25,6 +25,7 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_parakeet_tdt_loader();
 std::shared_ptr<runtime::IVoiceModelLoader> make_phonon2_asr_loader();
 std::shared_ptr<runtime::IVoiceModelLoader> make_underdog_bark3_loader();
 std::shared_ptr<runtime::IVoiceModelLoader> make_haas_asr_loader();
+std::shared_ptr<runtime::IVoiceModelLoader> make_fluid_speech_loader();
 
 class ParakeetTDTSessionBase : public runtime::RuntimeSessionBase {
 public:
@@ -77,12 +78,17 @@ private:
     runtime::TaskResult run_long_form(
         const runtime::AudioBuffer & audio,
         const ParakeetDecodeOptions & options);
+    runtime::TaskResult run_independent_windows(
+        const runtime::AudioBuffer & audio,
+        const ParakeetDecodeOptions & options);
     runtime::TaskResult run_vad_chunks(
         const runtime::AudioBuffer & audio,
         const std::unordered_map<std::string, std::string> & request_options,
         const ParakeetDecodeOptions & options);
     runtime::IOfflineVoiceTaskSession & vad_session();
 
+    enum class LongFormStrategy { Stateful, Stateless };
+    LongFormStrategy long_form_strategy_ = LongFormStrategy::Stateful;
     std::string offline_mode_ = "full_context";
     int64_t center_samples_ = 0;
     int64_t left_context_samples_ = 0;
@@ -123,7 +129,6 @@ private:
     int64_t left_context_samples_ = 0;
     int64_t right_context_samples_ = 0;
     int64_t next_center_start_sample_ = 0;
-    int64_t decoded_frame_offset_ = 0;
     int64_t buffer_start_sample_ = 0;
     int64_t received_samples_ = 0;
     runtime::AudioBuffer streaming_audio_;

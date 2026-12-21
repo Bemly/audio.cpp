@@ -420,6 +420,215 @@ void test_host_and_best_backends_still_resolve() {
     best.type = BackendType::BestAvailable;
     BackendHandle best_backend(engine::core::init_backend(best));
     require(best_backend.handle != nullptr, "best backend is null");
+
+    const auto resolved_best = engine::core::resolve_best_backend_device();
+    require_eq(
+        static_cast<int>(resolved_best.type),
+        static_cast<int>(engine::core::backend_type(best_backend.handle)),
+        "resolve_best_backend_device matches init_backend(BestAvailable) backend_type");
+    ggml_backend_reg_t best_reg = ggml_backend_reg_by_name(resolved_best.info.backend.c_str());
+    require(best_reg != nullptr, "resolve_best_backend_device registry exists");
+    ggml_backend_dev_t expected_best_dev = ggml_backend_reg_dev_get(
+        best_reg, static_cast<size_t>(resolved_best.device));
+    require(
+        expected_best_dev == ggml_backend_get_device(best_backend.handle),
+        "resolve_best_backend_device matches init_backend(BestAvailable) ggml device");
+
+    const auto resolved_cpu = engine::core::resolve_effective_backend_device(cpu);
+    require_eq(
+        static_cast<int>(resolved_cpu.type),
+        static_cast<int>(BackendType::Cpu),
+        "resolve_effective_backend_device(Cpu) type");
+    require_eq(resolved_cpu.device, 0, "resolve_effective_backend_device(Cpu) device");
+
+    const auto resolved_effective_best = engine::core::resolve_effective_backend_device(best);
+    require_eq(
+        static_cast<int>(resolved_effective_best.type),
+        static_cast<int>(resolved_best.type),
+        "resolve_effective_backend_device(BestAvailable) type");
+    require_eq(
+        resolved_effective_best.device,
+        resolved_best.device,
+        "resolve_effective_backend_device(BestAvailable) device");
+    require_eq(
+        resolved_effective_best.info.device_name,
+        resolved_best.info.device_name,
+        "resolve_effective_backend_device(BestAvailable) device_name");
+}
+
+void test_device_name_resolution_synthetic_cases() {
+    auto make_dev = [](std::string reg, std::string opt, int idx, std::string dev_name, std::string desc, std::string type = "GPU") {
+        engine::core::BackendDeviceInfo d;
+        d.backend = std::move(reg);
+        d.backend_option = std::move(opt);
+        d.index = idx;
+        d.device_name = std::move(dev_name);
+        d.description = std::move(desc);
+        d.name = !d.description.empty() ? d.description : d.device_name;
+        d.type = std::move(type);
+        return d;
+    };
+
+    const std::vector<engine::core::BackendDeviceInfo> devices = {
+        make_dev("CUDA", "cuda", 0, "CUDA0", "NVIDIA GeForce RTX 5090"),
+        make_dev("CUDA", "cuda", 1, "CUDA1", "NVIDIA GeForce RTX 4090"),
+        make_dev("CUDA", "cuda", 10, "CUDA10", "NVIDIA GeForce RTX 4090 D"),
+        make_dev("Vulkan", "vulkan", 0, "Vulkan0", "NVIDIA GeForce RTX 5090"),
+        make_dev("Vulkan", "vulkan", 1, "Vulkan1", "Intel(R) Arc(TM) A770 Graphics", "IGPU"),
+        make_dev("ROCm", "hip", 0, "ROCm0", "AMD Radeon RX 7900 XTX"),
+        make_dev("MTL", "metal", 0, "MTL0", "Apple M3 Max"),
+        make_dev("CPU", "cpu", 0, "CPU", "CPU", "CPU"),
+        make_dev("BLAS", "", 0, "BLAS", "Accelerate", "ACCEL"),
+    };
+
+    // Tier 1: exact case-insensitive ggml device_name match (no prefix collision CUDA1 vs CUDA10).
+    {
+        const auto r = engine::core::resolve_backend_device("CUDA1", std::nullopt, devices);
+        require_eq(static_cast<int>(r.type), static_cast<int>(BackendType::Cuda), "CUDA1 backend");
+        require_eq(r.device, 1, "CUDA1 index");
+
+        const auto lower = engine::core::resolve_backend_device("  vulkan1  ", std::nullopt, devices);
+        require_eq(static_cast<int>(lower.type), static_cast<int>(BackendType::Vulkan), "trimmed lowercase Vulkan1 backend");
+        require_eq(lower.device, 1, "trimmed lowercase Vulkan1 index");
+
+        const auto rocm = engine::core::resolve_backend_device("rocm0", std::nullopt, devices);
+        require_eq(static_cast<int>(rocm.type), static_cast<int>(BackendType::Hip), "ROCm0 resolves to Hip");
+        require_eq(rocm.device, 0, "ROCm0 index");
+
+        const auto cpu = engine::core::resolve_backend_device("cpu", std::nullopt, devices);
+        require_eq(static_cast<int>(cpu.type), static_cast<int>(BackendType::Cpu), "CPU resolves to Cpu");
+        require_eq(cpu.device, 0, "CPU index");
+    }
+
+    // Tier 2: exact description beats substring (RTX 4090 must not collide with RTX 4090 D).
+    {
+        const auto r = engine::core::resolve_backend_device("nvidia geforce rtx 4090", std::nullopt, devices);
+        require_eq(static_cast<int>(r.type), static_cast<int>(BackendType::Cuda), "exact RTX 4090 backend");
+        require_eq(r.device, 1, "exact RTX 4090 index");
+    }
+
+    // Tier 3: unique case-insensitive description substring match.
+    {
+        const auto intel = engine::core::resolve_backend_device("intel", std::nullopt, devices);
+        require_eq(static_cast<int>(intel.type), static_cast<int>(BackendType::Vulkan), "Intel substring backend");
+        require_eq(intel.device, 1, "Intel substring index");
+
+        const auto radeon = engine::core::resolve_backend_device("7900 xtx", std::nullopt, devices);
+        require_eq(static_cast<int>(radeon.type), static_cast<int>(BackendType::Hip), "Radeon substring backend");
+        require_eq(radeon.device, 0, "Radeon substring index");
+    }
+
+    // Disambiguation via backend_filter when same physical GPU appears under CUDA and Vulkan.
+    {
+        bool ambiguous = false;
+        try {
+            (void) engine::core::resolve_backend_device("RTX 5090", std::nullopt, devices);
+        } catch (const std::runtime_error & error) {
+            const std::string msg = error.what();
+            ambiguous = msg.find("ambiguous") != std::string::npos &&
+                msg.find("CUDA0") != std::string::npos &&
+                msg.find("Vulkan0") != std::string::npos;
+        }
+        require(ambiguous, "unfiltered RTX 5090 across CUDA and Vulkan must fail as ambiguous");
+
+        const auto vulkan_5090 = engine::core::resolve_backend_device("RTX 5090", BackendType::Vulkan, devices);
+        require_eq(static_cast<int>(vulkan_5090.type), static_cast<int>(BackendType::Vulkan), "filtered Vulkan RTX 5090");
+        require_eq(vulkan_5090.device, 0, "filtered Vulkan RTX 5090 index");
+    }
+
+    // Identical dual GPUs on the same backend: description is ambiguous, exact ggml name selects one.
+    {
+        const std::vector<engine::core::BackendDeviceInfo> dual_gpu = {
+            make_dev("CUDA", "cuda", 0, "CUDA0", "NVIDIA GeForce RTX 5090"),
+            make_dev("CUDA", "cuda", 1, "CUDA1", "NVIDIA GeForce RTX 5090"),
+        };
+        for (const char * query : {"NVIDIA GeForce RTX 5090", "5090"}) {
+            bool ambiguous = false;
+            try {
+                (void) engine::core::resolve_backend_device(query, BackendType::Cuda, dual_gpu);
+            } catch (const std::runtime_error & error) {
+                const std::string msg = error.what();
+                ambiguous = msg.find("ambiguous") != std::string::npos &&
+                    msg.find("CUDA0") != std::string::npos &&
+                    msg.find("CUDA1") != std::string::npos;
+            }
+            require(ambiguous, std::string("dual identical GPU query must be ambiguous: ") + query);
+        }
+        const auto second = engine::core::resolve_backend_device("CUDA1", BackendType::Cuda, dual_gpu);
+        require_eq(second.device, 1, "exact CUDA1 disambiguates identical GPUs");
+    }
+
+    // Non-selectable registries (BLAS) must never match.
+    {
+        for (const char * query : {"BLAS", "Accelerate"}) {
+            bool rejected = false;
+            try {
+                (void) engine::core::resolve_backend_device(query, std::nullopt, devices);
+            } catch (const std::runtime_error & error) {
+                rejected = std::string(error.what()).find("available:") != std::string::npos;
+            }
+            require(rejected, std::string("non-selectable registry must not match: ") + query);
+        }
+    }
+
+    // Empty, whitespace-only, missing, cross-backend mismatch, and BestAvailable filter must fail cleanly.
+    for (const char * empty_query : {"", "   \t\n "}) {
+        bool rejected = false;
+        try {
+            (void) engine::core::resolve_backend_device(empty_query, std::nullopt, devices);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find("empty") != std::string::npos;
+        }
+        require(rejected, "empty/whitespace device name must be rejected");
+    }
+    {
+        bool rejected = false;
+        try {
+            (void) engine::core::resolve_backend_device("CUDA0", BackendType::Vulkan, devices);
+        } catch (const std::runtime_error & error) {
+            const std::string msg = error.what();
+            rejected = msg.find("no vulkan device matches") != std::string::npos &&
+                msg.find("available:") != std::string::npos;
+        }
+        require(rejected, "backend filter mismatch must fail with available devices");
+    }
+    {
+        bool rejected = false;
+        try {
+            (void) engine::core::resolve_backend_device("CPU", BackendType::BestAvailable, devices);
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find("best") != std::string::npos;
+        }
+        require(rejected, "BestAvailable backend filter with device name must be rejected");
+    }
+}
+
+void test_device_name_resolution_live_round_trip() {
+    ensure_backends_loaded();
+    const auto listed = engine::core::list_backend_devices(false);
+    for (const auto & device : listed) {
+        if (device.backend_option.empty() || device.device_name.empty()) {
+            continue;
+        }
+        const auto expected_type = backend_type_for_option(device.backend_option);
+        require(expected_type.has_value(), "known backend option for " + device.device_name);
+        const auto resolved = engine::core::resolve_backend_device(device.device_name);
+        require_eq(
+            static_cast<int>(resolved.type),
+            static_cast<int>(*expected_type),
+            device.device_name + " live resolved backend");
+        require_eq(resolved.device, device.index, device.device_name + " live resolved index");
+
+        BackendConfig config;
+        config.type = resolved.type;
+        config.device = resolved.device;
+        BackendHandle handle(engine::core::init_backend(config));
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(device.backend.c_str());
+        require(reg != nullptr, device.device_name + " registry");
+        ggml_backend_dev_t expected_dev = ggml_backend_reg_dev_get(reg, static_cast<size_t>(device.index));
+        require(ggml_backend_get_device(handle.handle) == expected_dev,
+            device.device_name + " init_backend opened the resolved ggml device");
+    }
 }
 
 void test_webgpu_backend_instances_share_a_stable_device() {
@@ -460,6 +669,118 @@ void test_webgpu_backend_instances_share_a_stable_device() {
     }
 }
 
+void test_best_and_effective_backend_resolution_synthetic_cases() {
+    auto make_dev = [](std::string reg, std::string opt, int idx, std::string dev_name, std::string desc, std::string type) {
+        engine::core::BackendDeviceInfo d;
+        d.backend = std::move(reg);
+        d.backend_option = std::move(opt);
+        d.index = idx;
+        d.device_name = std::move(dev_name);
+        d.description = std::move(desc);
+        d.name = !d.description.empty() ? d.description : d.device_name;
+        d.type = std::move(type);
+        return d;
+    };
+
+    // 1. GPU beats IGPU and CPU (even if IGPU/CPU appear earlier in registry order).
+    {
+        const std::vector<engine::core::BackendDeviceInfo> devices = {
+            make_dev("BLAS", "", 0, "BLAS", "Accelerate", "ACCEL"),
+            make_dev("CPU", "cpu", 0, "CPU", "CPU", "CPU"),
+            make_dev("Vulkan", "vulkan", 0, "Vulkan0", "Intel Arc IGPU", "IGPU"),
+            make_dev("CUDA", "cuda", 0, "CUDA0", "NVIDIA GeForce RTX 5090", "GPU"),
+        };
+        const auto resolved = engine::core::resolve_best_backend_device(devices);
+        require_eq(static_cast<int>(resolved.type), static_cast<int>(BackendType::Cuda), "GPU beats IGPU/CPU");
+        require_eq(resolved.device, 0, "GPU device index");
+        require_eq(resolved.info.backend_option, std::string("cuda"), "GPU backend_option");
+    }
+
+    // 2. IGPU beats CPU and ACCEL/META when no GPU is present.
+    {
+        const std::vector<engine::core::BackendDeviceInfo> devices = {
+            make_dev("META", "", 0, "META0", "Meta", "META"),
+            make_dev("BLAS", "", 0, "BLAS", "OpenBLAS", "ACCEL"),
+            make_dev("CPU", "cpu", 0, "CPU", "CPU", "CPU"),
+            make_dev("Vulkan", "vulkan", 0, "Vulkan0", "AMD Radeon Graphics", "IGPU"),
+        };
+        const auto resolved = engine::core::resolve_best_backend_device(devices);
+        require_eq(static_cast<int>(resolved.type), static_cast<int>(BackendType::Vulkan), "IGPU beats CPU");
+        require_eq(resolved.device, 0, "IGPU device index");
+    }
+
+    // 3. CPU selected when only CPU + ACCEL + META exist.
+    {
+        const std::vector<engine::core::BackendDeviceInfo> devices = {
+            make_dev("META", "", 0, "META0", "Meta", "META"),
+            make_dev("BLAS", "", 0, "BLAS", "OpenBLAS", "ACCEL"),
+            make_dev("CPU", "cpu", 0, "CPU", "CPU", "CPU"),
+        };
+        const auto resolved = engine::core::resolve_best_backend_device(devices);
+        require_eq(static_cast<int>(resolved.type), static_cast<int>(BackendType::Cpu), "CPU fallback");
+        require_eq(resolved.device, 0, "CPU device index");
+    }
+
+    // 4. Unmapped GPU registry (e.g. OpenCL) still resolves with BestAvailable and preserves registry name.
+    {
+        const std::vector<engine::core::BackendDeviceInfo> devices = {
+            make_dev("OpenCL", "", 0, "OpenCL0", "Adreno GPU", "GPU"),
+            make_dev("CPU", "cpu", 0, "CPU", "CPU", "CPU"),
+        };
+        const auto resolved = engine::core::resolve_best_backend_device(devices);
+        require_eq(static_cast<int>(resolved.type), static_cast<int>(BackendType::BestAvailable), "unmapped GPU type");
+        require_eq(resolved.info.backend, std::string("OpenCL"), "unmapped GPU registry preserved");
+        require_eq(resolved.info.backend_option, std::string(""), "unmapped GPU backend_option empty");
+    }
+
+    // 5. Empty or ACCEL-only device lists throw std::runtime_error.
+    for (const auto & invalid_list : {
+             std::vector<engine::core::BackendDeviceInfo>{},
+             std::vector<engine::core::BackendDeviceInfo>{make_dev("BLAS", "", 0, "BLAS", "OpenBLAS", "ACCEL")},
+         }) {
+        bool threw = false;
+        try {
+            (void) engine::core::resolve_best_backend_device(invalid_list);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        require(threw, "resolve_best_backend_device throws when no GPU/IGPU/CPU device exists");
+    }
+
+    // 6. Explicit resolve_effective_backend_device: exact match, default-impl CPU normalization, and fallback.
+    {
+        const std::vector<engine::core::BackendDeviceInfo> devices = {
+            make_dev("CUDA", "cuda", 0, "CUDA0", "NVIDIA RTX 4090", "GPU"),
+            make_dev("CUDA", "cuda", 1, "CUDA1", "NVIDIA RTX 5090", "GPU"),
+            make_dev("CPU", "cpu", 0, "CPU", "x86_64 CPU", "CPU"),
+        };
+        BackendConfig cuda1;
+        cuda1.type = BackendType::Cuda;
+        cuda1.device = 1;
+        const auto r_cuda1 = engine::core::resolve_effective_backend_device(cuda1, devices);
+        require_eq(static_cast<int>(r_cuda1.type), static_cast<int>(BackendType::Cuda), "explicit CUDA1 type");
+        require_eq(r_cuda1.device, 1, "explicit CUDA1 index");
+        require_eq(r_cuda1.info.device_name, std::string("CUDA1"), "explicit CUDA1 device_name");
+        require_eq(r_cuda1.info.description, std::string("NVIDIA RTX 5090"), "explicit CUDA1 description");
+
+        BackendConfig cpu_with_nonzero_device;
+        cpu_with_nonzero_device.type = BackendType::Cpu;
+        cpu_with_nonzero_device.device = 3;
+        const auto r_cpu = engine::core::resolve_effective_backend_device(cpu_with_nonzero_device, devices);
+        require_eq(static_cast<int>(r_cpu.type), static_cast<int>(BackendType::Cpu), "default-impl CPU type");
+        require_eq(r_cpu.device, 0, "default-impl CPU normalized to index 0");
+        require_eq(r_cpu.info.device_name, std::string("CPU"), "default-impl CPU device_name");
+
+        BackendConfig missing_vulkan;
+        missing_vulkan.type = BackendType::Vulkan;
+        missing_vulkan.device = 2;
+        const auto r_fallback = engine::core::resolve_effective_backend_device(missing_vulkan, devices);
+        require_eq(static_cast<int>(r_fallback.type), static_cast<int>(BackendType::Vulkan), "fallback type");
+        require_eq(r_fallback.device, 2, "fallback device");
+        require_eq(r_fallback.info.backend_option, std::string("vulkan"), "fallback backend_option");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +790,9 @@ int main() {
         test_every_enumerated_device_resolves();
         test_unregistered_backends_are_rejected();
         test_host_and_best_backends_still_resolve();
+        test_device_name_resolution_synthetic_cases();
+        test_best_and_effective_backend_resolution_synthetic_cases();
+        test_device_name_resolution_live_round_trip();
         test_backend_impls();
         test_text_listing_format_is_stable();
         test_json_listing_matches_selection();

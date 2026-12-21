@@ -29,7 +29,7 @@ Options:
 > warning. Output may differ from SOXR.
 
 Convert the four upstream checkpoints with
-[`tools/community_models/convert_dettato.py`](../../tools/community_models/convert_dettato.py).
+[`tools/gguf/dettato_convert.py`](../../tools/gguf/dettato_convert.py).
 The converter accepts `--source`, `--upstream`, `--output`, `--weight-type` and
 `--log-file`; use `--help` for the full command syntax.
 
@@ -37,3 +37,10 @@ The converter accepts `--source`, `--upstream`, `--output`, `--weight-type` and
 
 Select **Dettato (experimental audio to MIDI)** in Studio, upload music and run
 transcription. The Downloads page uses the same F16 package from the model spec.
+
+## License
+
+The [upstream code and all four model checkpoints](https://github.com/kobimusic/dettato)
+are licensed under Apache-2.0. Retain the upstream LICENSE and NOTICE when
+redistributing. See the [model-license table](../model_licenses.md) for the
+checkpoint sources.

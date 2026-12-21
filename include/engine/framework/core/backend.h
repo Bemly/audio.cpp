@@ -46,10 +46,50 @@ struct BackendDeviceInfo {
     ggml_backend_dev_caps caps{};
 };
 
+struct ResolvedBackendDevice {
+    BackendType type = BackendType::Cpu;
+    int device = 0;
+    BackendDeviceInfo info;
+};
+
 // Enumerates every device of every loaded ggml backend registry, in registry order.
 // query_properties also reads each device's PCI id, memory and caps. On CUDA and HIP
 // that creates the device's primary context, so the plain listing leaves it off.
 std::vector<BackendDeviceInfo> list_backend_devices(bool query_properties = false);
+// Resolves a user-supplied device name (from --device-name / "device_name") to a
+// concrete (BackendType, device index) pair without probing device properties
+// (avoiding CUDA/HIP context creation on unused GPUs). Matches selectable devices
+// (optionally filtered to backend_filter) by:
+//   1. exact case-insensitive ggml device_name (e.g. "CUDA0", "Vulkan1", "CPU")
+//   2. exact case-insensitive description (or display name)
+//   3. unique case-insensitive substring of description (or display name)
+// Throws std::runtime_error listing available devices on empty, missing, or ambiguous matches.
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter,
+    const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_backend_device(
+    const std::string & query,
+    std::optional<BackendType> backend_filter = std::nullopt);
+// Canonical --backend option label for a BackendType (e.g. "cpu", "cuda", "best").
+const char * backend_option_label(BackendType type) noexcept;
+// Resolves which device `BackendType::BestAvailable` ("best") selects,
+// mirroring ggml_backend_init_best() (first GPU, then IGPU, then CPU in GGML
+// registry order, ignoring ACCEL/META) without probing properties or creating
+// a backend context. Throws std::runtime_error if no GPU, IGPU, or CPU device
+// is present.
+ResolvedBackendDevice resolve_best_backend_device(const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_best_backend_device();
+// Resolves the concrete backend and device that `init_backend(config)` selects
+// without creating a backend context. Delegates to resolve_best_backend_device()
+// for BackendType::BestAvailable; for explicit backends, looks up the matching
+// (type, device) entry (using device 0 for default-impl CPU, matching
+// ggml_backend_init_by_type) and falls back to the canonical option label if no
+// enumerated device matches.
+ResolvedBackendDevice resolve_effective_backend_device(
+    const BackendConfig & config,
+    const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_effective_backend_device(const BackendConfig & config);
 void print_backend_devices(std::ostream & out);
 // --list-devices --json: schema_version 1, documented in docs/usage.md.
 void print_backend_devices_json(std::ostream & out);
@@ -61,6 +101,7 @@ void print_backend_devices_json(std::ostream & out, const std::vector<BackendDev
 void ensure_backends_loaded();
 
 ggml_backend_t init_backend(const BackendConfig & config);
+void free_backend(ggml_backend_t backend);
 void set_backend_threads(ggml_backend_t backend, int threads);
 // The CPU backend's extra weight buffer types, in ggml's order of preference
 // (AMX and KleidiAI when built, then CPU_REPACK). Their weights are laid out
@@ -118,6 +159,11 @@ ggml_status compute_backend_graph(
     ggml_backend_t backend,
     ggml_cgraph * graph,
     ggml_backend_graph_plan_t plan = nullptr,
+    const char * label = nullptr);
+ggml_status compute_backend_sched_graph(ggml_backend_sched_t sched, ggml_cgraph * graph);
+ggml_status compute_backend_graph_async(
+    ggml_backend_t backend,
+    ggml_cgraph * graph,
     const char * label = nullptr);
 
 struct HostGraphPlan {

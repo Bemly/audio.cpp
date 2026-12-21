@@ -250,7 +250,7 @@ struct PlbertSession {
     ggml_tensor * output = nullptr;
     ggml_cgraph * graph = nullptr;
     std::unique_ptr<core::GraphWorkspace> workspace;
-    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> blas{nullptr, ggml_backend_free};
+    std::unique_ptr<ggml_backend, decltype(&core::free_backend)> blas{nullptr, core::free_backend};
     std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> scheduler{nullptr, ggml_backend_sched_free};
 
     PlbertSession(
@@ -399,7 +399,7 @@ struct PlbertSession {
         ggml_backend_tensor_set(attn_mask, attn_mask_host.data(), 0, ggml_nbytes(attn_mask));
         core::set_backend_threads(backend, n_threads);
         const ggml_status status = scheduler
-            ? ggml_backend_sched_graph_compute(scheduler.get(), graph)
+            ? engine::core::compute_backend_sched_graph(scheduler.get(), graph)
             : engine::core::compute_backend_graph(backend, graph);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error(std::string("kokoro_plbert_encode graph compute failed: ") + ggml_status_to_string(status));

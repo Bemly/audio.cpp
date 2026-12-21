@@ -8,6 +8,15 @@ namespace engine::models::pocket_tts {
 
 struct PocketTTSAssets;
 struct PocketTTSHostWeights;
+struct PocketTTSModelConfig;
+enum class PromptPunctuation;
+
+// The reference's prepare_text_prompt under the model's text settings: the prompt the tokenizer sees.
+std::string prepare_prompt_text(
+    const PocketTTSModelConfig & config,
+    const std::string & text,
+    PromptPunctuation punctuation,
+    bool * short_prompt = nullptr);
 
 struct TextConditionerConfig {
     int64_t hidden_size = 1024;
@@ -17,6 +26,7 @@ struct TextConditioningResult {
     std::string prepared_text;
     std::vector<int32_t> tokens;
     std::vector<float> text_embeddings;
+    bool short_prompt = false;
 };
 
 class TextConditioner {

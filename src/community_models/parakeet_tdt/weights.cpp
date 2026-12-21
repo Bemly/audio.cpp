@@ -68,12 +68,16 @@ ParakeetSubsamplingWeights load_subsampling(
     w.layers[1].depthwise_bias = store.load_f32_tensor(source, sub + ".layers.5.bias", {C});
     w.layers[1].pointwise = load_conv2d(store, source, sub + ".layers.6", conv_st, C, C, 1, 1, true);
     const int64_t ff = config.frontend.feature_size / enc.subsampling_factor;
-    // RelPositionalEncoding's xscaling (multiply by sqrt(d_model)) folded into
-    // the subsampling projection instead of running as its own ggml_scale over
-    // the encoder input. sqrt(1024) = 32 exactly, so this is bit-exact; see
-    // scaled_f32. Both weight and bias must be scaled, since the scale was
-    // applied after the linear.
-    const float xscale = std::sqrt(static_cast<float>(enc.hidden_size));
+    // RelPositionalEncoding's xscaling (x sqrt(d_model)) folded into the
+    // subsampling projection instead of running as its own ggml_scale over the
+    // encoder input. Both weight and bias must be scaled, since the scale is
+    // applied after the linear; for hidden_size 1024, sqrt = 32 (a power of
+    // two), so the fold is bit-exact (see scaled_f32).
+    //
+    // Existing packages keep the original fold, regardless of scale_input.
+    // New upstream-weight packages explicitly opt into the config's scaling.
+    const float xscale = enc.subsampling_scale_mode == ParakeetSubsamplingScaleMode::FromConfig && !enc.scale_input
+        ? 1.0f : std::sqrt(static_cast<float>(enc.hidden_size));
     w.linear.weight = store.make_from_f32(
         engine::core::TensorShape::from_dims({enc.hidden_size, C * ff}),
         matmul_st,
@@ -211,6 +215,8 @@ std::shared_ptr<const ParakeetWeights> load_parakeet_weights(
     auto w = std::make_shared<ParakeetWeights>();
     w->store = std::make_shared<engine::core::BackendWeightStore>(backend, backend_type, "parakeet_tdt.weights", ctx_bytes);
     w->encoder = load_encoder_weights(*w->store, *assets.source, assets.config, matmul_st, conv_st);
+    if (assets.impl->load_encoder_input_block)
+        w->encoder.input_block = assets.impl->load_encoder_input_block(*w->store, assets, matmul_st);
     w->decoder = load_decoder_weights(*w->store, *assets.source, assets, matmul_st);
     w->store->upload();
     assets.source->release_storage();

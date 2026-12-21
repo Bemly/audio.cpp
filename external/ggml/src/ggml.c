@@ -917,6 +917,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
     },
+    [GGML_TYPE_FP8_E4M3] = {
+        .type_name                = "fp8_e4m3",
+        .blck_size                = QK_FP8,
+        .type_size                = sizeof(block_fp8),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_fp8_e4m3,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_fp8_e4m3_ref,
+    },
     [36] = { // GGML_TYPE_IQ4_NL_4_4
         .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",
         .blck_size                = 0,
@@ -5351,6 +5359,20 @@ struct ggml_tensor * ggml_conv_2d_direct(
     return result;
 }
 
+void ggml_conv_3d_direct_set_cuda_implicit(struct ggml_tensor * tensor) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_3D && tensor->op_params[12] == 0);
+    GGML_ASSERT(tensor->src[0]->type == GGML_TYPE_F16 && tensor->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) && ggml_is_contiguous(tensor->src[1]));
+    ggml_set_op_params_i32(tensor, 12, 2);
+}
+
+void ggml_conv_3d_direct_set_metal_implicit(struct ggml_tensor * tensor) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_3D && tensor->op_params[12] == 0);
+    GGML_ASSERT(tensor->src[0]->type == GGML_TYPE_F16 && tensor->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) && ggml_is_contiguous(tensor->src[1]));
+    ggml_set_op_params_i32(tensor, 12, 3);
+}
+
 void ggml_conv_3d_direct_set_cudnn(struct ggml_tensor * tensor, struct ggml_tensor * bias, bool round_bf16, bool prepacked_weights, int replicate_depth_left) {
     GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_3D);
     GGML_ASSERT(ggml_get_op_params_i32(tensor, 14) == 0 || ggml_get_op_params_i32(tensor, 14) == 1);
@@ -5987,6 +6009,13 @@ struct ggml_tensor * ggml_flash_attn_f16_head40(
     return result;
 }
 
+void ggml_conv_2d_direct_set_cuda_implicit(struct ggml_tensor * tensor) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_2D && ggml_get_op_params_i32(tensor, 7) == 0);
+    GGML_ASSERT(tensor->src[0]->type == GGML_TYPE_F16 && tensor->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(tensor->src[0]) && ggml_is_contiguous(tensor->src[1]));
+    ggml_set_op_params_i32(tensor, 9, 1);
+}
+
 void ggml_conv_2d_direct_set_cudnn(struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_2D);
     ggml_set_op_params_i32(tensor, 7, 1);
@@ -5994,11 +6023,17 @@ void ggml_conv_2d_direct_set_cudnn(struct ggml_tensor * tensor) {
 
 void ggml_conv_2d_direct_set_metal_implicit(struct ggml_context * ctx, struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor && tensor->op == GGML_OP_CONV_2D && ggml_get_op_params_i32(tensor, 7) == 0);
-    GGML_ASSERT(tensor->src[0]->type == GGML_TYPE_F32 && tensor->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT((tensor->src[0]->type == GGML_TYPE_F32 || tensor->src[0]->type == GGML_TYPE_F16) &&
+                tensor->src[1]->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(tensor->src[0]) && tensor->src[0]->ne[2] % 32 == 0);
     // Retain the ordinary inputs for a correct CPU fallback.
     tensor->src[2] = ggml_cont(ctx, ggml_permute(ctx, tensor->src[0], 1, 2, 0, 3));
-    tensor->src[3] = ggml_cont(ctx, ggml_permute(ctx, tensor->src[1], 1, 2, 0, 3));
+    struct ggml_tensor * input = ggml_permute(ctx, tensor->src[1], 1, 2, 0, 3);
+    tensor->src[3] = tensor->src[0]->type == GGML_TYPE_F16
+        ? ggml_cast(ctx, input, GGML_TYPE_F16) : ggml_cont(ctx, input);
+    if (tensor->src[0]->type == GGML_TYPE_F16) {
+        ggml_set_op_params_i32(tensor->src[3], 0, GGML_CPY_METAL_CONV_2D_PACK_INPUT_F16);
+    }
     ggml_set_op_params_i32(tensor, 8, 1);
 }
 
@@ -6355,6 +6390,12 @@ struct ggml_tensor * ggml_flash_attn_ext_with_bias_mask(
         scale,
         max_bias,
         logit_softcap);
+}
+
+void ggml_flash_attn_ext_set_lowering(struct ggml_tensor * a, enum ggml_flash_attn_ext_lowering lowering) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(lowering == GGML_FLASH_ATTN_EXT_LOWERING_DEFAULT || lowering == GGML_FLASH_ATTN_EXT_LOWERING_CUDA_TILE_128);
+    ggml_set_op_params_i32(a, 4, lowering);
 }
 
 void ggml_flash_attn_ext_set_prec(
@@ -8842,6 +8883,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TQ1_0:   result = quantize_tq1_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_0:   result = quantize_tq2_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_1:   result = quantize_tq2_1  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_FP8_E4M3: result = quantize_fp8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XXS: result = quantize_iq2_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ2_XS:  result = quantize_iq2_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_IQ3_XXS: result = quantize_iq3_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

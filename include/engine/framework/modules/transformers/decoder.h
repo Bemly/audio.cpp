@@ -6,6 +6,7 @@
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/positional_modules.h"
 
+#include <array>
 #include <optional>
 #include <vector>
 
@@ -96,6 +97,8 @@ struct DecoderStaticCachePolicy {
 
 struct DecoderMLPPolicy {
     DecoderMLPMode mode = DecoderMLPMode::Exact;
+    // Preserve large SwiGLU activations when projecting from F32 into Q4_0 weights.
+    bool vulkan_q4_0_down_f32_input = false;
 };
 
 struct DecoderRuntimePolicy {
@@ -149,6 +152,8 @@ struct DecoderLayerWeights {
     // Optional per-frequency RoPE divisors (head_dim / 2), used by Llama-3
     // scaling and compatible checkpoints.
     std::optional<core::TensorValue> rope_frequency_factors;
+    // Input factors for separate Q, K, V and output projections.
+    std::array<std::optional<core::TensorValue>, 4> attention_input_factors{};
 };
 
 struct DecoderLayerOutputs {

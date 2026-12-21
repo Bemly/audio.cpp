@@ -1,4 +1,5 @@
 #include "engine/community_models/parakeet_tdt/hotwords.h"
+#include "engine/framework/runtime/errors.h"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +24,16 @@ int main() {
         check(disabled.empty(), "zero strength disables policy");
         check(parse_phonon_hotwords("[\"Ada Lovelace\",{\"word\":\"Quillon\",\"spoken\":[\"kwil on\"]}]")[0].word == "Ada Lovelace", "JSON phrases");
         check(parse_phonon_hotwords("Ada Lovelace\nQuillon")[0].word == "Ada Lovelace", "newline phrases");
+        for (const auto * input : {"Ada, Qu\x80", "[\"Ada\",\"Qu\x80\"]"}) {
+            bool invalid = false;
+            try { (void)parse_phonon_hotwords(input); }
+            catch (const engine::runtime::InvalidRequestError &) { invalid = true; }
+            check(invalid, "Malformed UTF-8 in hotwords is a client error");
+        }
+        const auto terms = parse_phonon_hotwords("école\x1fМосква, ÉCOLE Москва");
+        check(terms.size() == 1 && terms.front().word == "école Москва", "Unicode deduplication and separators");
+        PhononHotwordAutomaton mixed(terms, {"▁École", "▁Москва", "<blank>"}, 2, 2);
+        check(mixed.bonus(0, 0) == 2 && mixed.bonus(mixed.step(0, 0), 1) == 2, "vocabulary case variants");
         bool rejected = false;
         try { PhononHotwordAutomaton bad(words, vocab, 4, NAN); } catch (const std::exception &) { rejected = true; }
         check(rejected, "nonfinite strength rejected");

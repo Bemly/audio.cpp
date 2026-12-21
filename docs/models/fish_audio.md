@@ -45,6 +45,20 @@ audiocpp_cli --task clon --family fish_audio \
   --out out_ref.wav
 ```
 
+## Directions in the text
+
+S2 Pro follows directions written in square brackets in the text, such as
+`[whispering]`, `[laughing]` or `[warm and happy]`. They are not limited to a
+fixed list; see Fish Audio's
+[emotion reference](https://docs.fish.audio/api-reference/emotion-reference).
+The text reaches the model as written.
+
+Long text is chunked in `tag_aware` mode by default: the same word and CJK
+budget splitting as `word_budget`, but a chunk never ends inside a bracket, as
+in fish-speech, which splits only between speaker turns.
+`word_budget` splits at spaces and can cut a direction such as
+`[whisper in small voice]` in two; the model then reads the second half aloud.
+
 ## Streaming
 
 Add `--mode streaming` to either CLI example to emit audio while the AR model
@@ -57,6 +71,35 @@ For HTTP streaming, configure the model with `"mode": "streaming"` and send
 only new PCM audio, not a growing prefix. See the [server API](../../app/server/README.md)
 for the streaming response format. The complete text is supplied up front;
 this is output streaming, not incremental text input.
+
+## Native Batching
+
+Offline Fish Audio sessions implement native batching
+(`IBatchedOfflineVoiceTaskSession::run_batch`), so the server's
+[`/v1/tasks/batch`](../../app/server/api.md#post-v1tasksbatch) generates up to
+four requests together: each slow-AR step and each fast-AR codebook step runs
+once for all of them, which reads the weights once instead of once per
+request. The model must be configured with `mode=offline`.
+
+- Batches run at 2 or 4 sequences (CUDA graphs are captured per shape); three
+  requests run as a batch of 4 with one idle lane, and more than four are split
+  into batches of up to four, longest text first. A lone request takes the
+  single-request path, so `run_batch` of one request equals `run`.
+- Each request keeps its own prompt (prefilled into its own KV lane), seed,
+  sampling options and repetition window. A request ends at `im_end` or its
+  `max_new_tokens`; its audio is decoded and reported at once, by request
+  index, while the others go on.
+- Requests above `text_chunk_size` are split as in `run()`; chunk *k* of
+  every request in a batch is generated together.
+- Batched sequences are not token-identical to `run()`: the batched slow step
+  rounds attention differently, as any change of attention shape does. A batch
+  gives the same audio for the same requests, seeds and batch composition; the
+  attention length is the batch's longest prompt plus its `max_new_tokens`.
+- Batching needs the device fast-AR sampler (CUDA or HIP) and `top_k` up to
+  256. Other backends, and requests outside that, run one after another.
+- Each extra sequence adds its own slow-AR KV cache (36 layers x K/V x attention
+  rows x 8 heads x 128, F16 on CUDA): about 220 MiB at 1,500 rows. The weights
+  are shared.
 
 ## Model
 
@@ -78,7 +121,7 @@ this is output streaming, not incremental text input.
 | `--reference-text` | text | empty string | Reference transcript; required with inline reference audio. |
 | `--max-tokens` | integer | `1024` | Maximum generated semantic tokens per chunk. `0` uses the default. |
 | `--text-chunk-size` | integer chars | `200` | Long-form chunk size. |
-| `--text-chunk-mode` | `default`, `tag_aware`, `japanese`, `endline` | `default` | Framework text chunking mode. |
+| `--text-chunk-mode` | `default`, `tag_aware`, `japanese`, `endline` | `tag_aware` | Framework text chunking mode. See [Directions in the text](#directions-in-the-text). |
 | `--temperature` | `(0, 2)` | `0.8` | Sampling temperature. |
 | `--top-k` | integer | `30` | Top-k sampling limit. |
 | `--top-p` | `(0, 1]` | `0.8` | Nucleus sampling limit. |
@@ -98,13 +141,17 @@ this is output streaming, not incremental text input.
 | `fish_audio.lora` | checkpoint file | not set | Prepared Fish Speech adapter. Slow/fast decoder projections and embeddings are supported; codec weights are unchanged. |
 | `fish_audio.lora_scale` | finite float | `1` | Multiplier for the adapter's alpha/r scaling. |
 | `fish_audio.reference_cache_slots` | integer | `1` | Prepared reference-audio cache slots. |
+| `fish_audio.reference_cache_dir` | directory | not set | Directory where encoded reference codes are kept across restarts, keyed by the build, the codec checkpoint, the encoder options, the device and the waveform. Unset: in-memory cache only. |
 | `fish_audio.weight_type` | `native`, `f32`, `f16`, `bf16`, `q8_0` | `native` | AR matmul weight storage type. |
 | `fish_audio.codec_weight_type` | `native`, `f32`, `f16`, `q8_0` | `native` | Codec conv/matmul weight storage type. |
 | `fish_audio.codec_encoder_bf16_compute` | bool | `false` | Use BF16 reference-encoder arithmetic on CUDA with F16/BF16 codec weights. Does not change codec decoding. |
+| `fish_audio.codec_fused_snake` | bool | `true` on CUDA, `false` elsewhere | Load the codec decoder's snakes with 1/alpha, so the CUDA backend fuses each snake (mul, sin, sqr, mul, add) into one kernel. Multiplying by 1/alpha differs from dividing by alpha by rounding only. Codes are unchanged. |
 | `fish_audio.ar_graph_arena_mb` | integer MiB >= 1 | `512` | AR graph arena size. |
 | `fish_audio.ar_weight_context_mb` | integer MiB >= 1 | `32` | AR weight context size. |
 | `fish_audio.codec_graph_arena_mb` | integer MiB >= 1 | `512` | Codec graph arena size. |
 | `fish_audio.codec_weight_context_mb` | integer MiB >= 1 | `32` | Codec weight context size. |
+| `fish_audio.codec_window_frames` | integer >= 0 | `0` | Offline codec decode window in frames. `0` decodes the whole generation in one graph, released after each request; that graph needs about 5 MiB of device memory per frame (about 4.5 GB for a 600-character take). With a window, device memory for the decode is bounded by the window (about 0.5 GB at 32 frames on CUDA) and the window graph is reused by the next request. Turn it on (`32`) where the whole decode does not fit beside the model, for example long takes on a 12 GB card, where it otherwise fails or, on WSL2, spills into shared system memory. Audio differs from whole-generation decoding by GEMM rounding only. |
+| `fish_audio.codec_overlap` | bool | `false` | With a decode window, decode each window on a worker thread while the AR model generates, so only the last window is decoded after generation. The codec runs on its own backend stream; codes are unchanged. `fish_audio.codec_decode_ms` then reports only the wait after generation. It adds a worker thread that shares the device with the AR model, so where the whole decode fits it is not expected to be faster; turn it on together with `codec_window_frames` to hide the window decodes behind generation. |
 
 To prepare a Fish Speech Lightning checkpoint, use its training alpha (not alpha/r):
 

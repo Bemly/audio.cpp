@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/audio/wav_writer.h"
+#include "engine/framework/audio/output_processing.h"
 #include "engine/framework/core/backend.h"
 
 #include <filesystem>
@@ -22,6 +23,10 @@ void require_known_args(int argc, char ** argv);
 void warn_ignored_args(int argc, char ** argv);
 
 std::vector<std::string> expand_cli_args(int argc, char ** argv);
+
+// Shared flag-to-option mappings for CLI requests and server model defaults.
+const std::unordered_map<std::string, std::string> & request_option_aliases();
+const std::unordered_map<std::string, std::string> & moe_session_option_aliases();
 
 std::optional<std::string> find_arg(int argc, char ** argv, const std::string & name);
 bool has_arg(int argc, char ** argv, const std::string & name);
@@ -45,9 +50,16 @@ int parse_non_negative_int(const std::string & value, const std::string & name);
 std::optional<float> parse_optional_float_arg(int argc, char ** argv, const std::string & name);
 std::optional<std::filesystem::path> optional_path_arg(int argc, char ** argv, const std::string & name);
 engine::core::BackendType parse_backend(const std::string & value);
+engine::core::BackendConfig parse_backend_config_from_cli(
+    int argc,
+    char ** argv,
+    int threads,
+    const std::vector<engine::core::BackendDeviceInfo> * devices = nullptr);
 engine::audio::WavSampleFormat parse_wav_sample_format(const std::string & value);
 // WAV writer settings for --out and --out-dir audio. With no --out-format this is the default
 // 16-bit hard-clipped output every route has always written.
+engine::audio::AudioOutputOptions audio_output_options_from_cli(
+    int argc, char ** argv, engine::audio::AudioOutputOptions options = {});
 engine::audio::WavWriteOptions wav_write_options_from_cli(int argc, char ** argv);
 
 }  // namespace minitts::cli

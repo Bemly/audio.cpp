@@ -12,29 +12,24 @@ archive.
 ## Build and run
 
 ```bash
-cmake --build build/<preset> --target parakeet_warm_bench
-
-build/<preset>/bin/parakeet_warm_bench \
-    --model models/parakeet-tdt-0.6b-v3 \
-    --audio tests/parakeet_tdt/assets/2086-149220-0033.wav \
-    --backend cpu   # or: --backend cuda
+cmake --build build/<preset> --target audiocpp_cli --parallel
 ```
 
-Equivalent CLI commands:
+CLI commands:
 
 ```bash
 # Offline full-context
 build/<preset>/bin/audiocpp_cli \
     --task asr --family parakeet_tdt \
     --model models/parakeet-tdt-0.6b-v3 --backend cpu \
-    --audio tests/parakeet_tdt/assets/2086-149220-0033.wav
+    --audio assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav
 
 # Offline bounded-window long-form
 build/<preset>/bin/audiocpp_cli \
     --task asr --family parakeet_tdt \
     --model models/parakeet-tdt-0.6b-v3 --backend cpu \
     --session-option parakeet_tdt.offline_mode=long_form \
-    --audio tests/parakeet_tdt/assets/2086-149220-0033.wav
+    --audio assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav
 
 # Buffered streaming from raw mono 16 kHz PCM
 ffmpeg -loglevel error -i input.wav -f f32le -ac 1 -ar 16000 - \
@@ -102,6 +97,41 @@ types stored in that file. The performance study below used the safetensors
 package plus session-time storage conversion; the GGUF checks validate
 standalone loading and output, not a separate GGUF-vs-safetensors speed claim.
 
+## Converting stock Parakeet GGUFs
+
+Use the unmodified `nvidia/parakeet-tdt-0.6b-v3` snapshot at revision
+`541d1f99c6b0c3cd0b11a95167540bb8edefd82b`:
+
+```bash
+python tools/gguf/parakeet_tdt_convert.py \
+    --source models/parakeet-tdt-0.6b-v3 \
+    --converter build/debug/bin/audiocpp_gguf \
+    --output models/Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf \
+    --type q8_0
+```
+
+Use `--type f16` and a different destination for an F16 package. The script
+checks the stock checkpoint identity and changes only its embedded configuration;
+projection weights are not divided by 32. The native converter performs the
+requested weight conversion and preserves the other sidecars.
+
+`encoder_config.subsampling_scale_mode` is a package enum:
+
+| Mode | Loader behavior |
+|---|---|
+| Missing or `legacy` | Preserve the unconditional ×√hidden_size projection fold. |
+| `config` | Honor `encoder_config.scale_input`: ×√hidden_size when true, otherwise ×1. |
+
+The script writes `config` mode, correcting stock Parakeet's long-silence failure.
+Existing unmarked packages, including conversion-adjusted Phonon-2, Bark 3 and
+Fluid Speech, keep their previous behavior. This is embedded package metadata,
+not a CLI or session option. Unknown modes are rejected.
+
+> [!NOTE]
+> The correction requires both a newly marked GGUF and a loader supporting this
+> mode. Older builds ignore the marker and retain legacy scaling. Existing stock
+> GGUFs remain unmarked and must be replaced; they are not fixed automatically.
+
 ## Model
 
 | Field | Value |
@@ -153,6 +183,7 @@ checkpoint or session setting, or leaves the optional value unset as described.
 | `parakeet_tdt.right_context_sec` | `float` | `2` | Future lookahead included when re-encoding each buffered-streaming window in seconds; default 2 and adds equivalent partial-result latency. Also applies to offline fixed/long_form windows. Declared range: minimum 0. |
 | `parakeet_tdt.streaming_attention_mode` | `full_context` | `full_context` | Attention policy inside each buffered window. full_context preserves bidirectional attention over the bounded window. |
 | `parakeet_tdt.offline_mode` | `full_context`, `long_form`, `auto` | `full_context` | Offline encoder scheduling. full_context encodes the whole utterance, long_form uses bounded overlapping windows, and auto selects long_form beyond audio_chunk_threshold_sec. |
+| `parakeet_tdt.long_form_strategy` | `stateful`, `stateless` | `stateful` | Offline long-form decoder strategy. stateful preserves incremental center decoding; stateless decodes full windows independently and selects words by timestamp midpoint. |
 | `parakeet_tdt.audio_chunk_threshold_sec` | `float` | `30.0` | Duration threshold used by offline_mode=auto before switching to bounded-window long-form execution; default 30 seconds. Declared range: minimum 0.001. |
 | `parakeet_tdt.vad_model_path` | `path` | `assets/framework/models/silero_vad` | VAD model path used by audio_chunk_mode=vad (any built-in VAD family); default assets/framework/models/silero_vad. |
 
@@ -168,6 +199,7 @@ native cache-aware streaming.
 |---|---|---|
 | Offline `full_context` | Whole utterance; quadratic attention grows with duration | One final result |
 | Offline `long_form` | Bounded overlapping windows; center regions decoded once | One final result |
+| Offline `long_form`, strategy `stateless` | Fresh decoder per complete window; words selected by timestamp midpoint | One final result |
 | Streaming | Same bounded windows with retained predictor state | Partial snapshots after right-context lookahead, then a final result |
 
 ## Architecture
@@ -201,7 +233,7 @@ weight variant, not a new model family.
 
 Orukeet publishes a `.nemo` checkpoint rather than a Transformers-compatible
 safetensors package, so conversion goes through
-`tools/community_models/convert_orukeet.py`, which maps the 651 NeMo tensors
+`tools/gguf/parakeet_tdt_orukeet_convert.py`, which maps the 651 NeMo tensors
 to the audio.cpp layout, reuses the stock sidecars (verified against the
 `.nemo` config; the r3 export audit certifies the tokenizer is unchanged),
 and packs a standalone GGUF via `audiocpp_gguf`. The script never downloads
@@ -210,7 +242,7 @@ anything; point it at a local copy of the pinned r3 file:
 ```bash
 uv run --python 3.12 --with torch --with pyyaml --with safetensors \
     --with sentencepiece --with numpy \
-  tools/community_models/convert_orukeet.py \
+  tools/gguf/parakeet_tdt_orukeet_convert.py \
     --checkpoint path/to/orukeet-v0.1.0.nemo \
     --converter build/<preset>/bin/audiocpp_gguf \
     --gguf-output models/Orukeet-GGUF/orukeet-q8_0.gguf \
@@ -223,7 +255,7 @@ Source checkpoint SHA-256:
 `031c8ddab4845aeced904a7cde8e8aa57993b2e344716cf83a545b079c473b56`.
 
 Validated on CUDA (RTX 4070 Ti SUPER) against the golden clip
-(`tests/parakeet_tdt/assets/2086-149220-0033.wav`): all four storage
+([historical recording](https://github.com/0xShug0/audio.cpp/raw/9b286bc49bf255655968259759f6c525a9060873/tests/parakeet_tdt/assets/2086-149220-0033.wav)): all four storage
 variants reproduce the checked-in stock transcription byte-identically with
 word timestamps — F32 (~210 ms, ~35x realtime), F16 (~141 ms, ~53x),
 BF16 (~186 ms, ~40x), Q8_0 (~162 ms, ~46x); tested files are about 2.5 GB
@@ -286,6 +318,23 @@ bounded-window scheduler even when `offline_mode=full_context`. Set the session
 option `parakeet_tdt.audio_chunk_duration_sec` for its center-window duration;
 the request option `audio_chunk_duration_sec` only controls VAD chunk duration.
 
+To opt into NeMo-style independent offline windows, use:
+
+```bash
+--session-option parakeet_tdt.offline_mode=long_form \
+--session-option parakeet_tdt.long_form_strategy=stateless
+```
+
+This decodes each complete context window with a fresh predictor, then retains
+words whose timestamp midpoints belong to its center region. Word ends use token
+durations rather than extending through silence to the next word. A final tail
+shorter than two encoder frames joins the preceding chunk. Existing window sizes
+and context controls still apply. This can recover speech after long silent gaps,
+but context-dependent recognition errors remain possible, as in upstream NeMo.
+Context warm-up adds decoder work; the output token limit counts only retained
+tokens. Existing `long_form`, `auto`, full-context, streaming and VAD behavior is
+unchanged unless the stateless strategy is explicitly selected.
+
 Set `--request-option audio_chunk_mode=vad` to use Silero VAD-planned speech
 spans instead of fixed windows. VAD mode uses
 `audio_chunk_duration_sec` as the maximum speech chunk duration, falling back to
@@ -312,18 +361,20 @@ defaults, not a deliberately handicapped configuration: `--threads` defaults
 to 8, and `parakeet_tdt.matmul_weight_type` defaults to `native`, which for
 this checkpoint means f32 (`config.json` declares `dtype: float32`).
 
-Re-measured on the current tree with the drift-cancelling harness (ABBA, 4
+For the historical measurements below, set `PARAKEET_HISTORICAL_AUDIO` to a
+local copy of the [original 7.435 s recording](https://github.com/0xShug0/audio.cpp/raw/9b286bc49bf255655968259759f6c525a9060873/tests/parakeet_tdt/assets/2086-149220-0033.wav).
+The shared input used by current tests is different; these timings were not rerun.
+
+Historically re-measured with the drift-cancelling harness (ABBA, 4
 passes, median of 5 iterations per run): tuned is **1.72x** default on CPU and
 **1.31x** on CUDA. Both defaults reproduce earlier figures closely; the CPU
 tuned row previously read ~750 ms, which was measured before the optimization
 pass and is now slightly conservative.
 
-```bash
-build/<preset>/bin/parakeet_warm_bench \
-    --model models/parakeet-tdt-0.6b-v3 --audio tests/parakeet_tdt/assets/2086-149220-0033.wav \
-    --backend cpu --threads 12 \
-    --session-option parakeet_tdt.matmul_weight_type=q8_0
-```
+The historical command and session harness are preserved in the
+[pre-cleanup guide](https://github.com/0xShug0/audio.cpp/blob/checkpoint/before-tests-cleanup/docs/models/parakeet_tdt.md) and
+[harness source](https://github.com/0xShug0/audio.cpp/blob/checkpoint/before-tests-cleanup/tests/parakeet_tdt/parakeet_warm_bench.cpp).
+These numbers were not re-measured after harness removal.
 
 Two settings account for essentially all of the tunable gap:
 
@@ -338,7 +389,7 @@ Two settings account for essentially all of the tunable gap:
 
 Measured over 120 FLEURS clips across 24 languages
 ([harness](../../tests/parakeet_tdt/multilingual/README.md),
-[raw transcripts](../../tests/parakeet_tdt/multilingual/results/README.md)):
+[raw transcripts](https://github.com/0xShug0/audio.cpp/blob/4363a483002df5b0c3eb83ae93addf0073de388c/tests/parakeet_tdt/multilingual/results/README.md)):
 
 | weight type | encode speed | transcript identical to f32 | absolute WER |
 |---|---|---|---|
@@ -395,6 +446,6 @@ and rejected are in
 
 ## Related Families
 
-[Phonon-2 ASR](phonon2_asr.md), [Underdog Bark 3](underdog_bark3.md), and
-[Haas Japanese ASR](haas.md) have dedicated families and usage guides while
+[Phonon-2 ASR](phonon2_asr.md), [Underdog Bark 3](underdog_bark3.md),
+[Haas Japanese ASR](haas.md), and [Fluid Speech Pro](fluid_speech.md) have dedicated families and usage guides while
 sharing the Parakeet implementation. Select their own `--family` values.

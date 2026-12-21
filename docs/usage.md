@@ -12,13 +12,14 @@ audiocpp_cli --task <task> --family <family> --model <model-dir> --backend <back
 
 | Option | Values | Default | Meaning |
 |---|---|---:|---|
-| `--task` | `gen`, `tts`, `clon`, `vc`, `svc`, `s2s`, `asr`, `align`, `vad`, `diar`, `sep`, `vdes`, `midi`, `wake`, `cls` | required | User task. |
+| `--task` | `gen`, `tts`, `clon`, `vc`, `svc`, `s2s`, `asr`, `align`, `vad`, `diar`, `sep`, `vdes`, `midi`, `wake`, `cls`, `spk`, `turn` | required | User task. |
 | `--family` | model family name | required | Selects the model implementation. Must match a registered loader (`audiocpp_cli --list-loaders`). |
 | `--model` | local model directory | required | Path to local model assets. |
 | `--backend` | `cpu`, `cuda`, `vulkan`, `metal`, `best` | `cpu` | Inference backend. |
 | `--mode` | `offline`, `streaming` | `offline` | Run mode. Most models are offline. |
 | `--device` | integer | `0` | Backend device index. |
-| `--list-devices` | flag | off | List available backend devices and exit; combine with `--backend`/`--device` to select one. Add `--json` for [machine-readable output](#listing-devices) with PCI ids and memory. |
+| `--device-name` | string | not set | Select a backend device by ggml device name (e.g. `CUDA0`, `Vulkan1`) or unique case-insensitive description substring (e.g. `"RTX 5090"`, `"Intel"`). Mutually exclusive with `--device`; combine with `--backend` to disambiguate when the same GPU appears on multiple backends. |
+| `--list-devices` | flag | off | List available backend devices and exit; combine with `--backend`/`--device` or `--device-name` to select one. Add `--json` for [machine-readable output](#listing-devices) with PCI ids and memory. |
 | `--threads` | integer | `4` | Backend/OpenMP worker threads. |
 | `--moe-cpu-share` | number, `0`–`1` | `0` | Global CPU share of disk-backed MoE expert-cache misses. |
 | `--log` | flag | off | Print progress and timing logs to stdout. |
@@ -227,7 +228,7 @@ If a CUDA or HIP device cannot give the process a context, for example a GPU in 
 | Streaming portrait video | [SoulX-FlashHead](models/soulx_flashhead.md) |
 | OmniVoice TTS, voice cloning, voice design, and streaming | [models/omnivoice.md](models/omnivoice.md) |
 | ASR models | [asr.md](asr.md) |
-| Classification, wake word, VAD, and diarization | [speech_analysis.md](speech_analysis.md) |
+| Classification, wake-word and turn detection, VAD, diarization, speaker embeddings, and forced alignment | [speech_analysis.md](speech_analysis.md) |
 | Audio tools, voice conversion, codec, and source separation | [audio_tools.md](audio_tools.md) |
 
 ### Backend implementation
@@ -249,8 +250,11 @@ An explicit zero share is disabled. Active placement policies require staged exp
 | `moe_disk_experts` | `--moe-disk-experts` | Stage native expert banks through bounded caches instead of keeping full banks resident. |
 | `moe_pin_experts` | `--moe-pin-experts` | Retain complete staged expert banks in pinned host RAM; requires backend support. |
 | `moe_expert_cache_size` | `--moe-expert-cache-size` | Slots per staged layer; at least top-k (twice top-k for Zonos2/3) and at most the expert count. |
+| `moe_host_expert_cache_size` | (session option only) | RAM slots per staged layer. A positive value also enables direct SSD reads on Linux. Zero (default) disables both. Use at least the backend slot count and at most the layer's expert count. |
+| `moe_overlap_prefill` | (session option only) | CUDA only. With pinned staged experts, a step that needs more experts than the cache holds uploads the next group into one half of the cache while the other half computes. Default true. False restores whole-cache groups with upload and compute in turns, which can be faster for some workloads. |
 | `moe_disk_expert_read_threads` | `--moe-disk-expert-read-threads` | Host staging readers, 1–64; parallel reads require OpenMP or Apple dispatch. |
 | `moe_cpu_expert_layers` | `--moe-cpu-expert-layers` | First N routed MoE layers execute on CPU. |
+| `moe_cpu_expert_mmap` | (session option only) | Resident CPU layers read their native expert banks straight from the GGUF's read-only mapping instead of copying them into memory: no anonymous RAM for the banks and no copy at load, the pages come from (and are shared with) the page cache. Default false. A bank the file does not hold as native storage of the bound shape is copied as before. |
 | `moe_cpu_share` | `--moe-cpu-share` | Compatibility spelling for `placement_cpu_share` with the specified share, 0–1. |
 | `moe_policy` | `--moe-policy` | Independent placement and eviction selection, separated by a comma. |
 
@@ -266,6 +270,21 @@ The CPU-layer count selects MoE ordinals `0..N-1`, not backbone indices;
 dense-only layers do not count. CPU-selected layers take precedence over
 `moe_cpu_share`. They retain full CPU banks in resident mode and bounded CPU
 caches in staged mode; selecting CPU does not implicitly pin full banks.
+
+**Bounded RAM cache and direct SSD reads**
+
+For a bounded RAM cache, set `moe_disk_experts=true`, `moe_expert_cache_size=16`
+and `moe_host_expert_cache_size=64` on a model with at least 64 experts per layer.
+The engine reads missing experts from the GGUF into native-format host slots
+and evicts the least recently used entries. Hybrid CPU execution and backend
+uploads share those slots. Leave the RAM cache disabled when the file fits in
+memory. Do not combine it with `moe_pin_experts=true`.
+
+On Linux, enabling the RAM cache automatically enables direct SSD reads
+(`O_DIRECT` with `pread`). This avoids caching the same expert weights in both
+the RAM slots and the OS page cache. The filesystem must support direct I/O.
+macOS and Windows use buffered reads.
+
 Positive `moe_cpu_share` requires `moe_disk_experts=true`.
 Ming3 Audio and Nemotron accept pinning as inactive in resident mode. Drama 3
 rejects `pin=true` without staging for both `moe_pin_experts` and

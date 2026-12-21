@@ -29,6 +29,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <limits>
 #include <list>
 #include <memory>
@@ -1016,23 +1020,29 @@ core::TensorValue build_encode_quantizer(
     return x;
 }
 
-modules::Snake1dWeights load_snake(core::BackendWeightStore & store, const assets::TensorSource & source, const std::string & name, int64_t channels, bool bf16 = false) {
-    if (bf16) {
-        auto alpha = source.require_f32(name + ".alpha", {1, channels, 1});
-        core::round_f32_to_bf16_in_place(alpha);
-        std::vector<float> inverse(alpha.size());
-        for (size_t i = 0; i < alpha.size(); ++i) {
-            // TorchScript fuses Snake in F32 and rounds only its output.
-            const float denominator = alpha[i] + ggml_bf16_to_fp32(ggml_fp32_to_bf16(1.0e-9F));
-            inverse[i] = 1.0F / denominator;
-        }
-        const auto shape = core::TensorShape::from_dims({1, channels, 1});
-        return {store.make_f32(shape, std::move(alpha)),
-            store.make_f32(shape, std::move(inverse))};
-    }
+// With `bf16` (the encoder) or `inverse` (the decoder with FishDacCodecRuntimeOptions::fused_snake), the snake is
+// loaded with 1/alpha beside alpha, both in the [1, C, 1] layout Snake1d reads directly. Its graph is then the
+// mul -> sin -> sqr -> mul -> add chain that the CUDA backend fuses into one kernel, instead of the five-kernel chain
+// that divides by alpha. Multiplying by 1/alpha differs from that divide by about 1 ulp of the activation.
+modules::Snake1dWeights load_snake(core::BackendWeightStore & store, const assets::TensorSource & source, const std::string & name, int64_t channels, bool bf16 = false, bool inverse = false) {
+    if (!bf16 && !inverse) {
     return {store.make_f32(
         core::TensorShape::from_dims({channels}),
         source.require_f32(name + ".alpha", {1, channels, 1}))};
+    }
+    auto alpha = source.require_f32(name + ".alpha", {1, channels, 1});
+    // TorchScript fuses Snake in F32 and rounds only its output.
+    const float epsilon = bf16 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16(1.0e-9F)) : 0.0F;
+    if (bf16) {
+        core::round_f32_to_bf16_in_place(alpha);
+    }
+    std::vector<float> inverse_alpha(alpha.size());
+    for (size_t i = 0; i < alpha.size(); ++i) {
+        inverse_alpha[i] = 1.0F / (alpha[i] + epsilon);
+    }
+    const auto shape = core::TensorShape::from_dims({1, channels, 1});
+    return {store.make_f32(shape, std::move(alpha)),
+        store.make_f32(shape, std::move(inverse_alpha))};
 }
 
 CodecTransformerWeights load_transformer(
@@ -1069,16 +1079,17 @@ ResidualUnitWeights load_residual_unit(
     const std::string & prefix,
     assets::TensorStorageType storage_type,
     int64_t channels,
-    bool bf16 = false) {
+    bool bf16 = false,
+    bool inverse_snake = false) {
     ResidualUnitWeights out;
-    out.snake1 = load_snake(store, source, prefix + ".block.0", channels, bf16);
+    out.snake1 = load_snake(store, source, prefix + ".block.0", channels, bf16, inverse_snake);
     out.conv1 = binding::conv1d_from_named_source(
         store,
         source,
         prefix + ".block.1.conv.weight",
         prefix + ".block.1.conv.bias",
         storage_type);
-    out.snake2 = load_snake(store, source, prefix + ".block.2", channels, bf16);
+    out.snake2 = load_snake(store, source, prefix + ".block.2", channels, bf16, inverse_snake);
     out.conv2 = binding::conv1d_from_named_source(
         store,
         source,
@@ -1154,7 +1165,8 @@ std::shared_ptr<FishCodecWeights> load_weights(
     assets::TensorStorageType matmul_storage_type,
     assets::TensorStorageType conv_storage_type,
     bool encoder_bf16_compute,
-    bool decoder_prepack_weights) {
+    bool decoder_prepack_weights,
+    bool fused_snake) {
     auto weights = std::make_shared<FishCodecWeights>();
     const bool prepack = decoder_prepack_weights &&
         (core::uses_ggml_cuda_or_hip_backend(backend_type) ||
@@ -1260,7 +1272,7 @@ std::shared_ptr<FishCodecWeights> load_weights(
     for (int64_t block_index = 0; block_index < 4; ++block_index) {
         const std::string prefix = decoder + ".model." + std::to_string(block_index + 1) + ".block";
         DecoderBlockWeights block;
-        block.snake = load_snake(store, source, prefix + ".0", decoder_channels);
+        block.snake = load_snake(store, source, prefix + ".0", decoder_channels, false, fused_snake);
         block.conv = binding::conv_transpose1d_from_named_source(
             store,
             source,
@@ -1268,12 +1280,12 @@ std::shared_ptr<FishCodecWeights> load_weights(
             prefix + ".1.conv.bias",
             conv_storage_type, prepack);
         decoder_channels /= 2;
-        block.residual1 = load_residual_unit(store, source, prefix + ".2", conv_storage_type, decoder_channels);
-        block.residual3 = load_residual_unit(store, source, prefix + ".3", conv_storage_type, decoder_channels);
-        block.residual9 = load_residual_unit(store, source, prefix + ".4", conv_storage_type, decoder_channels);
+        block.residual1 = load_residual_unit(store, source, prefix + ".2", conv_storage_type, decoder_channels, false, fused_snake);
+        block.residual3 = load_residual_unit(store, source, prefix + ".3", conv_storage_type, decoder_channels, false, fused_snake);
+        block.residual9 = load_residual_unit(store, source, prefix + ".4", conv_storage_type, decoder_channels, false, fused_snake);
         weights->decoder_blocks.push_back(std::move(block));
     }
-    weights->decoder_final_snake = load_snake(store, source, decoder + ".model.5", 96);
+    weights->decoder_final_snake = load_snake(store, source, decoder + ".model.5", 96, false, fused_snake);
     weights->decoder_final = binding::conv1d_from_named_source(
         store,
         source,
@@ -1965,30 +1977,92 @@ public:
         return decode_graph_->run(codes);
     }
 
+    DecodeGraph * stream_graph(int64_t frames) {
+        auto found = std::find_if(stream_decode_graphs_.begin(), stream_decode_graphs_.end(),
+            [&](const auto & entry) { return entry.first == frames; });
+        if (found == stream_decode_graphs_.end()) {
+            auto graph = std::make_unique<DecodeGraph>(
+                component_->impl_->config, component_->impl_->weights,
+                execution_, graph_arena_bytes_, frames, true);
+            stream_decode_graphs_.emplace_front(frames, std::move(graph));
+        } else {
+            stream_decode_graphs_.splice(stream_decode_graphs_.begin(), stream_decode_graphs_, found);
+        }
+        // Growth shapes and one final partial batch stay cached between requests.
+        while (stream_decode_graphs_.size() > 6) {
+            if (stream_decode_last_ == stream_decode_graphs_.back().second.get()) stream_decode_last_ = nullptr;
+            stream_decode_graphs_.pop_back();
+        }
+        return stream_decode_graphs_.front().second.get();
+    }
+
     runtime::AudioBuffer decode_stream(const FishDacCodes & codes) {
         if (codes.frames <= 0) {
             throw std::runtime_error("Fish DAC streaming decode requires positive codec frames");
         }
-        auto found = std::find_if(stream_decode_graphs_.begin(), stream_decode_graphs_.end(),
-            [&](const auto & entry) { return entry.first == codes.frames; });
-        if (found == stream_decode_graphs_.end()) {
-            auto graph = std::make_unique<DecodeGraph>(
-                component_->impl_->config, component_->impl_->weights,
-                execution_, graph_arena_bytes_, codes.frames, true);
-            stream_decode_graphs_.emplace_front(codes.frames, std::move(graph));
-        } else {
-            stream_decode_graphs_.splice(stream_decode_graphs_.begin(), stream_decode_graphs_, found);
-        }
-        auto * graph = stream_decode_graphs_.front().second.get();
+        window_graph_ = nullptr;
+        auto * graph = stream_graph(codes.frames);
         auto audio = graph->run_stream(codes, stream_decode_last_);
         stream_decode_last_ = graph;
-        // Growth shapes and one final partial batch stay cached between requests.
-        while (stream_decode_graphs_.size() > 6) stream_decode_graphs_.pop_back();
         return audio;
     }
 
     void reset_decode_stream() {
         stream_decode_last_ = nullptr;
+        window_graph_ = nullptr;
+    }
+
+    void begin_windowed_decode(int64_t window_frames) {
+        if (window_frames <= 0) {
+            throw std::runtime_error("Fish DAC windowed decode requires a positive window");
+        }
+        // The window graph carries its own state from window to window; a later
+        // decode_stream starts from a reset state.
+        stream_decode_last_ = nullptr;
+        window_graph_ = stream_graph(window_frames);
+        window_frames_ = window_frames;
+        window_started_ = false;
+    }
+
+    runtime::AudioBuffer decode_window(const FishDacCodes & codes) {
+        if (window_graph_ == nullptr) {
+            throw std::runtime_error("Fish DAC windowed decode was not begun, or already ended with a short window");
+        }
+        if (codes.frames <= 0 || codes.frames > window_frames_) {
+            throw std::runtime_error("Fish DAC windowed decode window must hold 1 to window_frames frames");
+        }
+        // A short window runs on the full-size graph: run() pads it with code 0 and
+        // trims the output. The decoder is causal, so the padding only adds samples
+        // after the real ones, which are dropped.
+        auto audio = window_graph_->run_stream(codes, window_started_ ? window_graph_ : nullptr);
+        window_started_ = true;
+        if (codes.frames < window_frames_) window_graph_ = nullptr;
+        return audio;
+    }
+
+    runtime::AudioBuffer decode_codes_windowed(const FishDacCodes & codes, int64_t window_frames) {
+        const auto & config = component_->impl_->config;
+        if (codes.frames <= 0 || codes.codebooks != config.total_codebooks ||
+            static_cast<int64_t>(codes.codes.size()) != codes.codebooks * codes.frames) {
+            throw std::runtime_error("Fish DAC windowed decode requires positive frames and a matching code shape");
+        }
+        begin_windowed_decode(window_frames);
+        runtime::AudioBuffer audio{config.sample_rate, 1, {}};
+        audio.samples.reserve(static_cast<size_t>(codes.frames * config.frame_length));
+        for (int64_t start = 0; start < codes.frames; start += window_frames) {
+            FishDacCodes window;
+            window.codebooks = codes.codebooks;
+            window.frames = std::min(window_frames, codes.frames - start);
+            window.codes.reserve(static_cast<size_t>(window.codebooks * window.frames));
+            for (int64_t book = 0; book < codes.codebooks; ++book) {
+                const auto begin = codes.codes.begin() + book * codes.frames + start;
+                window.codes.insert(window.codes.end(), begin, begin + window.frames);
+            }
+            const auto part = decode_window(window);
+            audio.samples.insert(audio.samples.end(), part.samples.begin(), part.samples.end());
+        }
+        window_graph_ = nullptr;
+        return audio;
     }
 
     runtime::AudioBuffer decode_latents(const FishDacLatents & latents) {
@@ -2016,6 +2090,7 @@ public:
         decode_graph_.reset();
         latent_decode_graph_.reset();
         stream_decode_last_ = nullptr;
+        window_graph_ = nullptr;
         stream_decode_graphs_.clear();
     }
 
@@ -2032,6 +2107,7 @@ public:
         decode_graph_.reset();
         latent_decode_graph_.reset();
         stream_decode_last_ = nullptr;
+        window_graph_ = nullptr;
         stream_decode_graphs_.clear();
     }
 
@@ -2048,6 +2124,9 @@ private:
     std::unique_ptr<DecodeGraph> decode_graph_;
     std::list<std::pair<int64_t, std::unique_ptr<DecodeGraph>>> stream_decode_graphs_;
     DecodeGraph * stream_decode_last_ = nullptr;
+    DecodeGraph * window_graph_ = nullptr;
+    int64_t window_frames_ = 0;
+    bool window_started_ = false;
     std::unique_ptr<LatentDecodeGraph> latent_decode_graph_;
 };
 
@@ -2074,7 +2153,8 @@ std::shared_ptr<const FishDacCodecComponent> FishDacCodecComponent::load_from_te
         options.matmul_weight_storage_type,
         options.conv_weight_storage_type,
         options.encoder_bf16_compute,
-        options.decoder_prepack_weights);
+        options.decoder_prepack_weights,
+        options.fused_snake);
     return std::shared_ptr<const FishDacCodecComponent>(new FishDacCodecComponent(std::move(impl)));
 }
 
@@ -2124,6 +2204,18 @@ void FishDacCodecRuntime::reset_decode_stream() {
     impl_->reset_decode_stream();
 }
 
+runtime::AudioBuffer FishDacCodecRuntime::decode_codes_windowed(const FishDacCodes & codes, int64_t window_frames) {
+    return impl_->decode_codes_windowed(codes, window_frames);
+}
+
+void FishDacCodecRuntime::begin_windowed_decode(int64_t window_frames) {
+    impl_->begin_windowed_decode(window_frames);
+}
+
+runtime::AudioBuffer FishDacCodecRuntime::decode_window(const FishDacCodes & codes) {
+    return impl_->decode_window(codes);
+}
+
 runtime::AudioBuffer FishDacCodecRuntime::decode_latents(const FishDacLatents & latents) {
     return impl_->decode_latents(latents);
 }
@@ -2142,6 +2234,109 @@ void FishDacCodecRuntime::release_encode_graph() {
 
 void FishDacCodecRuntime::release_runtime_graphs() {
     impl_->release_runtime_graphs();
+}
+
+struct FishDacOverlappedDecode::State {
+    FishDacCodecRuntime & codec;
+    int64_t codebooks;
+    int64_t window;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<int32_t> pending;  // frame-major, codebooks values a frame
+    bool done = false;
+    bool cancelled = false;
+    std::exception_ptr error;
+    runtime::AudioBuffer audio;
+    std::thread worker;
+
+    State(FishDacCodecRuntime & codec_, int64_t codebooks_, int64_t window_)
+        : codec(codec_), codebooks(codebooks_), window(window_) {}
+
+    void run() {
+        try {
+            bool begun = false;
+            for (;;) {
+                std::vector<int32_t> taken;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    const auto frame_values = static_cast<size_t>(window * codebooks);
+                    ready.wait(lock, [&] { return cancelled || done || pending.size() >= frame_values; });
+                    if (cancelled) return;
+                    if (pending.empty()) return;  // done and drained
+                    const size_t count = std::min(pending.size(), frame_values);
+                    taken.assign(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(count));
+                    pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(count));
+                }
+                FishDacCodes codes;
+                codes.codebooks = codebooks;
+                codes.frames = static_cast<int64_t>(taken.size()) / codebooks;
+                codes.codes.resize(taken.size());
+                for (int64_t frame = 0; frame < codes.frames; ++frame) {
+                    for (int64_t book = 0; book < codebooks; ++book) {
+                        codes.codes[static_cast<size_t>(book * codes.frames + frame)] =
+                            taken[static_cast<size_t>(frame * codebooks + book)];
+                    }
+                }
+                if (!begun) {
+                    codec.begin_windowed_decode(window);
+                    begun = true;
+                }
+                auto part = codec.decode_window(codes);
+                if (audio.samples.empty()) {
+                    audio.sample_rate = part.sample_rate;
+                    audio.channels = part.channels;
+                }
+                audio.samples.insert(audio.samples.end(), part.samples.begin(), part.samples.end());
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex);
+            error = std::current_exception();
+            pending.clear();
+        }
+    }
+};
+
+FishDacOverlappedDecode::FishDacOverlappedDecode(FishDacCodecRuntime & codec, int64_t codebooks, int64_t window_frames)
+    : state_(std::make_unique<State>(codec, codebooks, window_frames)) {
+    if (codebooks <= 0 || window_frames <= 0) {
+        throw std::runtime_error("Fish DAC overlapped decode requires positive codebooks and window");
+    }
+    state_->worker = std::thread([state = state_.get()] { state->run(); });
+}
+
+FishDacOverlappedDecode::~FishDacOverlappedDecode() {
+    if (!state_ || !state_->worker.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->cancelled = true;
+    }
+    state_->ready.notify_all();
+    state_->worker.join();
+}
+
+void FishDacOverlappedDecode::push(const int32_t * frame) {
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->error) std::rethrow_exception(state_->error);
+        if (state_->done) throw std::runtime_error("Fish DAC overlapped decode received a frame after finish");
+        state_->pending.insert(state_->pending.end(), frame, frame + state_->codebooks);
+    }
+    ++pushed_;
+    if (pushed_ % state_->window == 0) state_->ready.notify_one();
+}
+
+runtime::AudioBuffer FishDacOverlappedDecode::finish() {
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->done = true;
+    }
+    state_->ready.notify_all();
+    if (state_->worker.joinable()) state_->worker.join();
+    if (state_->error) std::rethrow_exception(state_->error);
+    if (pushed_ == 0) {
+        throw std::runtime_error("Fish DAC overlapped decode requires positive codec frames");
+    }
+    return std::move(state_->audio);
 }
 
 }  // namespace engine::codecs

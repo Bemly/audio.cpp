@@ -2,6 +2,7 @@
 
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/codecs/semantic_dac_vae_runtime.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -44,6 +45,9 @@ struct IrodoriModelConfig {
     float dropout = 0.0F;
     int64_t text_vocab_size = 99574;
     std::string text_encoder_type = "scratch";
+    // Python's ModelConfig default. The v4 Small checkpoints set
+    // "sbintuitions/modernbert-ja-310m".
+    std::string text_tokenizer_repo = "sbintuitions/sarashina2.2-0.5b";
     bool text_add_bos = true;
     int64_t text_dim = 512;
     int64_t text_layers = 10;
@@ -112,16 +116,7 @@ struct IrodoriModelConfig {
     double caption_mlp_ratio_resolved() const noexcept;
 };
 
-struct IrodoriCodecConfig {
-    int64_t encoder_dim = 64;
-    int64_t latent_dim = 1024;
-    int64_t decoder_dim = 1536;
-    int64_t n_codebooks = 16;
-    int64_t codebook_size = 1024;
-    int64_t codebook_dim = 32;
-    int sample_rate = 48000;
-    int64_t hop_length = 1920;
-};
+using IrodoriCodecConfig = codecs::SemanticDacVaeConfig;
 
 struct IrodoriTTSAssets {
     // The model directory as given (or the directory of the given file). Unlike

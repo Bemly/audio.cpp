@@ -1,4 +1,5 @@
 #include "engine/community_models/voxcpm1/session.h"
+#include "engine/framework/runtime/language.h"
 
 #include "engine/framework/assets/weight_adapter.h"
 #include "engine/framework/io/filesystem.h"
@@ -222,20 +223,6 @@ int64_t product(const std::vector<int64_t> &values) {
   return out;
 }
 
-std::optional<std::string> extract_request_language(const runtime::TaskRequest &request) {
-  if (request.text_input.has_value() && !request.text_input->language.empty()) {
-    return request.text_input->language;
-  }
-  if (request.voice.has_value() && request.voice->style.has_value() &&
-      request.voice->style->language.has_value()) {
-    return request.voice->style->language;
-  }
-  if (const auto lang = runtime::find_option(request.options, {"language", "lang"})) {
-    return *lang;
-  }
-  return std::nullopt;
-}
-
 } // namespace
 
 bool VoxCPM1SessionBase::EncodedPromptCacheKeyEqual::operator()(
@@ -357,7 +344,7 @@ runtime::TaskResult VoxCPM1SessionBase::run_offline_request(const runtime::TaskR
 
   const auto wall_start = Clock::now();
   // Apply the shared language-aware Chinese-script normalization policy.
-  const auto language = extract_request_language(request);
+  const auto language = runtime::script_language(request);
   auto maybe_convert = [&](std::string_view text) -> std::string {
     return engine::text::maybe_convert_traditional_to_simplified_opt(text, language);
   };
@@ -471,7 +458,7 @@ VoxCPM1SessionBase::run_streaming_request(
       release_guard(this, release_runtime_memory);
 
   const auto wall_start = Clock::now();
-  const auto language = extract_request_language(request);
+  const auto language = runtime::script_language(request);
   auto maybe_convert = [&](std::string_view text) -> std::string {
     return engine::text::maybe_convert_traditional_to_simplified_opt(text, language);
   };
@@ -729,34 +716,34 @@ VoxCPM1GenerationOptions VoxCPM1SessionBase::generation_options_from_request(
                             "cfm_noise_file"})
           .value_or("");
   if (options.min_tokens < 0) {
-    throw std::runtime_error("VoxCPM1 min_tokens must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 min_tokens must be non-negative");
   }
   if (options.max_tokens < 0) {
-    throw std::runtime_error("VoxCPM1 max_tokens must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 max_tokens must be non-negative");
   }
   if (options.max_tokens == 0) {
     options.max_tokens = assets_->config.max_length;
   }
   if (options.min_tokens > options.max_tokens) {
-    throw std::runtime_error("VoxCPM1 min_tokens must not exceed max_tokens");
+    throw runtime::InvalidRequestError("VoxCPM1 min_tokens must not exceed max_tokens");
   }
   if (options.max_tokens > assets_->config.max_length) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 max_tokens exceeds model config max_length");
   }
   if (options.num_inference_steps <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 num_inference_steps must be positive");
   }
   if (options.guidance_scale < 0.0F) {
-    throw std::runtime_error("VoxCPM1 guidance_scale must be non-negative");
+    throw runtime::InvalidRequestError("VoxCPM1 guidance_scale must be non-negative");
   }
   if (options.retry_badcase_max_times <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 retry_badcase_max_times must be positive");
   }
   if (options.retry_badcase_ratio_threshold <= 0.0F) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "VoxCPM1 retry_badcase_ratio_threshold must be positive");
   }
   reject_enabled_denoise(request.options,

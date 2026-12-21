@@ -858,7 +858,7 @@ struct GeneratorGraphSession {
     ggml_cgraph *graph = nullptr;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t *gallocr = nullptr;
-    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> blas{nullptr, ggml_backend_free};
+    std::unique_ptr<ggml_backend, decltype(&core::free_backend)> blas{nullptr, core::free_backend};
     std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> scheduler{nullptr, ggml_backend_sched_free};
 
     GeneratorGraphSession(const KittenWeights::GeneratorWeights &weights_in, ggml_backend_t backend_in,
@@ -1086,7 +1086,7 @@ struct GeneratorGraphSession {
         engine::debug::timing_log_scalar("kitten.decoder.generator.style_upload_ms", style_upload_ms);
         core::set_backend_threads(backend, n_threads);
         ggml_status status = GGML_STATUS_SUCCESS;
-        const double compute_ms = measure_ms([&]() { status = scheduler ? ggml_backend_sched_graph_compute(scheduler.get(), graph) : engine::core::compute_backend_graph(backend, graph); });
+        const double compute_ms = measure_ms([&]() { status = scheduler ? engine::core::compute_backend_sched_graph(scheduler.get(), graph) : engine::core::compute_backend_graph(backend, graph); });
         engine::debug::timing_log_scalar("kitten.decoder.generator.graph.compute_ms", compute_ms);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error(std::string("kitten generator graph compute failed: ") +

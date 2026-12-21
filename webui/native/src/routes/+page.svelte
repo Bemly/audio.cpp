@@ -1,10 +1,10 @@
 <script lang="ts">
   import { browser } from '$app/environment';
   import { onDestroy, onMount } from 'svelte';
-  import { AudioLines, Code, FileText, FolderOpen, MessageSquare, Mic, Play, SlidersHorizontal, Square, Trash2, User, Users, Video } from '@lucide/svelte';
+  import { AudioLines, Code, FileText, FolderOpen, MessageSquare, Mic, Play, RefreshCw, SlidersHorizontal, Square, Trash2, User, Users, Video } from '@lucide/svelte';
   import { browserDecodeToWav, concatenateAudioBlobs } from '$lib/audio';
   import {
-    base64AudioUrl,
+    base64AudioBlob,
     availableVoices,
     browseDirectories,
     cleanPartialModelInstall,
@@ -32,17 +32,20 @@
     type ModelPackageSize,
     type DirectoryBrowserResponse
   } from '$lib/api';
-  import { catalog, parameterCatalog, requirePackageLoadTarget, taskLabels, streamingFamilies, withPackageLoadTarget } from '$lib/catalog';
+  import { catalog, configuredModelVariants, parameterCatalog, requirePackageLoadTarget, taskLabels, streamingFamilies, withPackageLoadTarget } from '$lib/catalog';
   import { createTranslator, resolveUiLanguage, uiLanguages } from '$lib/i18n';
   import { StreamPlayback } from '$lib/media/stream_playback';
   import { base64Bytes } from '$lib/media/pcm_wav';
+  import { sessionOptionsMatch } from '$lib/session_drift';
   import MediaPreview from '$lib/MediaPreview.svelte';
+  import MusicArtifacts from '$lib/models/MusicArtifacts.svelte';
   import LoraControls from '$lib/LoraControls.svelte';
   import VoicePicker from '$lib/VoicePicker.svelte';
   import { defaultChunkBudget, splitTtsChunks } from '$lib/text';
   import { UI_THEME_STORAGE_KEY, resolvedTheme, resolveUiTheme, uiThemes, type UiTheme } from '$lib/theme';
   import { modelStudioPanelFor, type GenericControlReplacements } from '$lib/models/panels';
   import AceStepPanel from '$lib/models/ace_step/AceStepPanel.svelte';
+  import { pickYue2WeightValue, resolveYue2ComponentChoices } from '$lib/models/yue2/weights';
   import type { PanelRunner } from '$lib/models/panel_runner';
   import { prepareRgb24Output } from '$lib/media/rgb24_video';
   import Arena from './Arena.svelte';
@@ -50,7 +53,18 @@
   import Configuration from './Configuration.svelte';
   import ModelLibrary from './ModelLibrary.svelte';
   import Library from './Library.svelte';
-  import { loadUiConfiguration, uiConfiguration, uiConfigurationError } from '$lib/configuration';
+  import { loadUiConfiguration, uiConfiguration, uiConfigurationError, updateUiConfiguration } from '$lib/configuration';
+  import {
+    autoSaveDirectory,
+    autoSaveFiles,
+    dataUrlToBlob,
+    ensureAutoSavePermissionOnUserGesture,
+    formatAutoSaveTimestamp,
+    loadAutoSaveDirectory,
+    requestAutoSaveDirectoryPermission,
+    sanitizeFilenameSegment,
+    type AutoSaveFile
+  } from '$lib/auto_save';
   import type {
     AudioOutput,
     CatalogEntry,
@@ -89,6 +103,8 @@
   let autoplay = false;
   let liveText = '';
   let playbackWarning = '';
+  let autoSaveNotice = '';
+  let autoSaveWarning = '';
   let playbackActive = false;
   let streamedAudioPlayed = false;
   let pendingLiveAudio: ArrayBuffer[] = [];
@@ -99,6 +115,7 @@
   const playback = new StreamPlayback();
   playback.onchange = () => { playbackActive = playback.playing; };
   $: canStreamOutput = !usesPanelRequest && streamingFamilies.has(selected?.family) &&
+    (selected?.family !== 'cohere_asr2' || selected?.task === 'asr') &&
     (!isConfiguredEntry(selected) || loadedModels.some(model => model.id === selectedId && model.mode === 'streaming'));
   $: useStreamOutput = streamOutput && canStreamOutput;
   let rewritingCaption = false;
@@ -130,7 +147,7 @@
   let advancedValues: Record<string, unknown> = {};
   let paramSpecs: ParamSpec[] = [];
   let outputAudio: AudioOutput[] = [];
-  let outputArtifacts: Array<{ id: string; url: string; extension: string; mime: string }> = [];
+  let outputArtifacts: Array<{ id: string; url: string; extension: string; mime: string; blob?: Blob }> = [];
   let outputText = '';
   let outputJson = '';
   let outputSettings: { url: string; filename: string } | null = null;
@@ -194,8 +211,10 @@
   let packageSizes: Record<string, ModelPackageSize> = {};
   let packageSizeState: 'idle' | 'running' | 'complete' | 'failed' = 'idle';
   let packageSizePoll: number | null = null;
-  let packageSizeRefreshInFlight = false;
+  let packageSizeRefreshPromise: Promise<void> | null = null;
   let refreshedInstallFinishes: Record<string, number> = {};
+  let reportedInstallFailures: Record<string, number> = {};
+  let dismissedInstallFailures: Record<string, number> = {};
   let quickStartVoices: string[] = [];
   let configuredVoices: string[] = [];
   let quickStartVoice = '';
@@ -214,6 +233,10 @@
     demo_4_woman: 'demo_4_woman'
   };
   const exposeAllStudioPackageFamilies = new Set([
+    'longcat_audiodit2', 'magenta_realtime_3', 'haru',
+    'ace_music',
+    'gigaedge_tts', 'bs_roformer', 'qwen_audio_jev', 'lfm_d1_omni', 'libra_tts',
+    'talkinghead',
     'lfm3_audio', 'ming3_tts', 'ming3_audio', 'latentsync', 'xtts_v2',
     'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'smart_turn',
     'maya1',
@@ -224,7 +247,7 @@
     'moss_ttsd',
     'moss_voicegen',
     'canary_asr',
-    'cohere_asr',
+    'cohere_asr', 'cohere_asr2',
     'moss_transcribe_diarize',
     'audiosr',
     'controlfoley',
@@ -232,7 +255,7 @@
     'cosyvoice3',
     'firered_audio',
     'fireredtts3',
-    'irodori_tts',
+    'irodori_tts', 'irodori_tts_v5', 'deformer', 'overtone',
     'kitten_tts2',
     'kokoro_tts',
     'meanvc2',
@@ -324,8 +347,9 @@
   }
 
   function setDuration(value: number) {
-    const minimum = selected?.family === 'moss_soundeffect' ? 0.1 : selected?.family === 'ace_step' ? -1 : 1;
+    const minimum = selected?.family === 'magenta_realtime_3' ? 0.04 : selected?.family === 'moss_soundeffect' ? 0.1 : selected?.family === 'ace_music' ? 0.08 : selected?.family === 'ace_step' ? -1 : 1;
     duration = Math.max(minimum, Number.isFinite(value) ? value : minimum);
+    if (selected?.family === 'ace_music') duration = Math.min(600, duration);
     if (selected?.family === 'minimax_h3') {
       advancedValues = { ...advancedValues, num_frames: miniMaxFramesForDuration(duration) };
     }
@@ -342,10 +366,6 @@
       importedSessionOptions = { ...importedSessionOptions };
       delete importedSessionOptions[spec.session_option || `${selected.family}.lora`];
       if (spec.group === 'lora') delete importedSessionOptions[`${selected.family}.lora_scale`];
-    }
-    if ((spec.group === 'lora' || ['auk', 'yue2', 'liveavatar', 'fish_drama3', 'ace_step'].includes(selected?.family || '')) && spec.scope === 'session') {
-      isLoaded = loadedModels.some((model) => model.id === selectedId && model.loaded &&
-        modelMatchesSelectedPackage(model, selected));
     }
     if (selected?.family === 'minimax_h3' && spec.name === 'num_frames') {
       const frames = Number(value);
@@ -386,9 +406,12 @@
     kugelaudio: 'KugelAudio', crisperwhisper: 'CrisperWhisper', index_echo: 'Index-Echo S2TT',
     audio_flamingo: 'Audio Flamingo', owsm: 'OWSM', owsm_ctc: 'OWSM-CTC',
     reuse: 'RE-USE', realtime_reuse: 'Real-time RE-USE', voice_isolator: 'Inworld Voice Isolator',
-    haas_asr: 'Haas Japanese ASR', lfm_d1_omni: 'd1-Omni audio decisions',
+    haas_asr: 'Haas Japanese ASR', fluid_speech: 'Fluid Speech Pro', lfm_d1_omni: 'd1-Omni audio decisions',
     nemotron_transcribe: 'Nemotron 3.5 Transcribe', phonon2_asr: 'Phonon-2 ASR',
     voxmel_tts: 'VoxMel', tiny_voca: 'tiny-voca', soulx_singer: 'SoulX-Singer', rosvot: 'ROSVOT',
+    beat_this: 'Beat This!',
+    ditto: 'DITTO', talkinghead: 'TalkingHead', kale_tts: 'Kale-TTS',
+    kitten_tts: 'KittenTTS', gradium_phonon: 'Gradium Phonon', pocket_tts: 'PocketTTS',
     m5_tts: 'M5-TTS', pocket_tts_small: 'PocketTTS Small', underdog_bark3: 'Underdog Bark 3',
     magenta_realtime_2: 'Magenta RealTime 2', soulx_flashhead: 'SoulX-FlashHead', sidon: 'Sidon', smart_turn: 'Smart Turn',
     gigaam_asr: 'GigaAM ASR',
@@ -411,6 +434,7 @@
     niagara_asr: 'Niagara ASR',
     canary_asr: 'Canary 180M Flash',
     cohere_asr: 'Cohere Transcribe',
+    cohere_asr2: 'Cohere Transcribe 2.0',
     moss_transcribe_diarize: 'MOSS-Transcribe-Diarize',
     apollo: 'Apollo',
     universr: 'UniverSR',
@@ -422,12 +446,13 @@
   };
 
   const asrTokenDefaults: Record<string, number> = {
-    canary_asr: 0, cohere_asr: 256, moss_transcribe_diarize: 5120
+    canary_asr: 0, cohere_asr: 256, cohere_asr2: 512, moss_transcribe_diarize: 5120
   };
   const asrLanguages: Record<string, string[]> = {
     tiny_voca: ['en'],
     m5_tts: ['zh', 'yue', 'zh-Sichuan', 'en', 'de', 'fr', 'ja', 'ko'],
     canary_asr: ['en', 'de', 'es', 'fr'],
+    cohere_asr2: ['auto', 'en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'el', 'ar', 'ja', 'zh', 'vi', 'ko'],
     cohere_asr: ['en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'el', 'ar', 'ja', 'zh', 'vi', 'ko'],
     // Confucius4-R2T2 takes canonical language names (the engine normalizes
     // case); 'Auto' leaves language detection on.
@@ -487,8 +512,11 @@
       : loadedModels;
     return models.map((model) => {
       const exact = loadedCatalogEntry(model);
+      const variant = configuredModelVariants.find((rule) =>
+        rule.family === model.family && (!rule.path || rule.path.test(model.path)));
       const familyMatch = catalog.find((entry) =>
-        entry.family === model.family && entry.task === model.task);
+        entry.family === model.family && entry.task === model.task &&
+        (!variant || variant.entryIds.includes(entry.id)));
       const base = exact || familyMatch;
       // Beside the catalog, the id tells the entry apart from the catalog's.
       const named = (name: string | undefined) => name && outsideCatalog ? `${name} (${model.id})` : name;
@@ -558,9 +586,25 @@
   $: workflowModels = activeCatalog
     .filter((entry) => workflowForEntry(entry) === activeWorkflow)
     .sort((left, right) => compareModelNames(left.display_name, right.display_name));
-  $: isLoaded = loadedModels.some((model) => model.id === selectedId && model.loaded &&
-    modelMatchesSelectedPackage(model, selected));
-  $: modelStudioPanelConfig = modelStudioPanelFor(selected?.family, selected?.task);
+  $: selectedResident = selectedId
+    ? loadedModels.find((model) => model.id === selectedId && model.loaded)
+    : undefined;
+  $: selectedSessionDrift = (() => {
+    void advancedValues;
+    void editedPackageOptions;
+    void importedSessionOptions;
+    void paramSpecs;
+    void packageSizes;
+    void selectedPackageIds;
+    void modelPath;
+    void directModelPath;
+    if (!selectedResident || !selected) return false;
+    if (settingsReloadRequired) return true;
+    return !modelMatchesSelectedPackage(selectedResident, selected);
+  })();
+  $: isLoaded = Boolean(selectedResident &&
+    (isConfiguredEntry(selected) || !selectedSessionDrift));
+  $: modelStudioPanelConfig = modelStudioPanelFor(selected?.family, selected?.task, modelPath);
   $: modelStudioPanel = modelStudioPanelConfig?.component;
   $: loraParamSpecs = paramSpecs.filter((spec) => spec.group === 'lora');
   $: genericParamSpecs = paramSpecs.filter((spec) => spec.group !== 'lora' &&
@@ -573,17 +617,17 @@
     selected?.id === 'firered-audio-acoustic-edit';
   $: allowsAutoDuration = selected?.family === 'ace_step';
   $: supportsTextOnlyTts = (
-    selected?.family === 'm5_tts' || selected?.family === 'voxmel_tts' || selected?.family === 'breeze_tts' ||
+    selected?.family === 'longcat_audiodit2' || selected?.family === 'm5_tts' || selected?.family === 'voxmel_tts' || selected?.family === 'breeze_tts' ||
     selected?.family === 'chatterbox_turbo' || selected?.family === 'maya1' || selected?.family === 'kugelaudio' || selected?.family === 'voxtral_tts' ||
     (selected?.family === 'lfm2_audio' && !selected?.builtin_voices?.length)
   ) && selected?.task === 'tts';
-  $: needsSource = ['asr', 'vc', 'svc', 's2s', 'sep', 'vad', 'diar', 'align', 'midi', 'turn', 'wake', 'cls'].includes(selected?.task) ||
-    isFireRedAudioEdit || selected?.family === 'liveavatar' || selected?.family === 'latentsync' || selected?.family === 'soulx_flashhead' ||
+  $: needsSource = ['asr', 'vc', 'svc', 's2s', 'sep', 'vad', 'diar', 'align', 'spk', 'midi', 'turn', 'wake', 'cls'].includes(selected?.task) ||
+    isFireRedAudioEdit || selected?.family === 'liveavatar' || selected?.family === 'latentsync' || selected?.family === 'soulx_flashhead' || selected?.family === 'ditto' || selected?.family === 'talkinghead' ||
     (['auk', 'mulacover'].includes(selected?.family) && selected?.task === 'gen');
-  $: acceptsSource = needsSource || (selected?.task === 'gen' && selected.family !== 'moss_soundeffect' && !replacesGenericControls.genSource);
+  $: acceptsSource = needsSource || (selected?.task === 'gen' && !['moss_soundeffect', 'ace_music'].includes(selected.family) && !replacesGenericControls.genSource);
   $: acceptsVideo = selected?.request_options?.includes('video') === true;
   $: needsVoice = (['clon', 'vc', 'svc'].includes(selected?.task) && selected?.family !== 'rvc') ||
-    (selected?.task === 's2s' && selected?.family === 'personaplex') ||
+    (selected?.task === 's2s' && ['personaplex', 'haru'].includes(selected?.family)) ||
     (selected?.task === 'tts' && !['supertonic'].includes(selected?.family) && !supportsTextOnlyTts);
   $: usesVibeVoiceSpeakerFiles = selected?.family === 'vibevoice' || selected?.family === 'moss_ttsd';
   $: usesBuiltInVoiceSelector = Boolean(selected?.builtin_voices?.length);
@@ -595,7 +639,7 @@
   $: lyricsRequired = requiresRequestOption(selected, 'lyrics');
   $: referenceTextRequired = (requiresRequestOption(selected, 'reference_text') &&
     !(allowsQuickStartVoice && quickStartVoice)) ||
-    (Boolean(voiceFile) && isQwenBase) || (['m5_tts', 'voxmel_tts'].includes(selected?.family) && selected?.task === 'clon');
+    (Boolean(voiceFile) && isQwenBase) || (['m5_tts', 'voxmel_tts', 'reverb', 'longcat_audiodit2'].includes(selected?.family) && selected?.task === 'clon');
   // A model with built-in voices also lists the server's voices (presets), but
   // not the embedded demo wavs, which such a model cannot clone.
   $: quickStartVoices = usesBuiltInVoiceSelector
@@ -616,9 +660,9 @@
   // LFM2.5-Audio and LFM3-Audio S2S text would replace the chat system prompt
   // the checkpoints were trained with, so it gets no text box, and text kept
   // from another model is not sent.
-  $: usesFixedChatPrompt = ['lfm2_audio', 'lfm3_audio'].includes(selected?.family) && selected?.task === 's2s';
+  $: usesFixedChatPrompt = ['lfm2_audio', 'lfm3_audio', 'haru'].includes(selected?.family) && selected?.task === 's2s';
   $: showsText = ['tts', 'clon', 'gen', 's2s', 'align', 'vdes'].includes(selected?.task) &&
-    !['apollo', 'universr', 'builtin_audio_utils', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon'].includes(selected?.family) &&
+    !['apollo', 'overtone', 'universr', 'builtin_audio_utils', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon'].includes(selected?.family) &&
     !usesFixedChatPrompt && !replacesGenericControls.text;
   $: supportsLiveAsr = selected?.task === 'asr' &&
     ['voxtral_realtime', 'nemotron_asr', 'higgs_audio_stt', 'sense_asr', 'vibevoice_asr_streaming', 'confucius4_r2t2'].includes(selected?.family);
@@ -697,19 +741,17 @@
       ...(entry.id === selectedId ? importedSessionOptions : {}), ...sessionParams };
   }
 
-  function packageSessionOptionsMatch(entry: CatalogEntry, choice: InstallPackageChoice, model: LoadedModel) {
-    choice = withPackageLoadTarget(choice, packageSizes[choice.id]);
-    const expected = mergedSessionOptions(entry, choice);
-    const keys = Array.from(new Set((entry.id === selectedId && directModelPath ? [] : entry.install_packages || [])
-      .flatMap((candidate) => Object.keys(packageSizes[candidate.id]?.load_target?.session_options || {}))));
-    if (entry.id === selectedId) {
-      for (const spec of paramSpecs.filter((candidate) => candidate.scope === 'session')) {
-        keys.push(spec.session_option || spec.name);
-      }
-    }
-    if (!keys.length) return true;
-    const actual = model.session_options || {};
-    return keys.every((key) => actual[key] === expected[key]);
+  function packageSessionOptionsMatch(
+    entry: CatalogEntry,
+    choice: InstallPackageChoice | undefined,
+    model: LoadedModel
+  ) {
+    const resolvedChoice = choice ? withPackageLoadTarget(choice, packageSizes[choice.id]) : undefined;
+    const expected = mergedSessionOptions(entry, resolvedChoice);
+    const packageKeys = (entry.id === selectedId && directModelPath ? [] : entry.install_packages || [])
+      .flatMap((candidate) => Object.keys(packageSizes[candidate.id]?.load_target?.session_options || {}));
+    const specs = entry.id === selectedId ? paramSpecs : [];
+    return sessionOptionsMatch(model.session_options, expected, specs, packageKeys);
   }
 
   function modelMatchesPackage(entry: CatalogEntry, model: LoadedModel, choice: InstallPackageChoice) {
@@ -721,7 +763,6 @@
   function modelMatchesSelectedPackage(model: LoadedModel, entry: CatalogEntry | undefined) {
     if (!entry) return catalogPathMatches(modelPath, model.path);
     const choice = selectedPackageChoice(entry);
-    if (!choice) return catalogPathMatches(modelPath, model.path);
     return catalogPathMatches(modelPath, model.path) &&
       packageSessionOptionsMatch(entry, choice, model);
   }
@@ -745,16 +786,28 @@
       (sizes[choice.id]?.installed === true && Boolean(sizes[choice.id]?.load_target));
   }
 
-  function studioPackageSlots(entry: CatalogEntry) {
+  $: studioPackageSlots = resolveStudioPackageSlots.bind(null, loadedModels, packageSizes, selectedPackageIds);
+
+  function resolveStudioPackageSlots(
+    models: LoadedModel[],
+    sizes: Record<string, ModelPackageSize>,
+    selections: Record<string, string>,
+    entry: CatalogEntry
+  ) {
     const choices = entry.install_packages || [];
     if (entry.family === 'ace_step' || entry.family === 'minimax_music3' ||
         exposeAllStudioPackageFamilies.has(entry.family)) {
       return choices.map((choice) => ({ key: choice.id, label: choice.label, choice }));
     }
-    const q8 = choices.find((choice) => choice.format === 'gguf' &&
-      ['q8', 'q8_0'].includes(choice.precision));
-    const fp16 = choices.find((choice) => choice.format === 'gguf' &&
-      ['f16', 'fp16', 'bf16'].includes(choice.precision));
+    const pickChoice = (precisions: string[]) => {
+      const candidates = choices.filter((choice) => choice.format === 'gguf' && precisions.includes(choice.precision));
+      const available = (choice: InstallPackageChoice) => packageIsAvailable(entry, choice, models, sizes);
+      return candidates.find((choice) => packageIsResident(entry, choice, models)) ??
+        candidates.find((choice) => choice.id === selections[entry.id] && available(choice)) ??
+        candidates.find(available) ?? candidates[0];
+    };
+    const q8 = pickChoice(['q8', 'q8_0']);
+    const fp16 = pickChoice(['f16', 'fp16', 'bf16']);
     if (!q8 && !fp16) {
       return choices.map((choice) => ({ key: choice.id, label: choice.label, choice }));
     }
@@ -876,14 +929,23 @@
   }
 
   function installProgressLabel(job: ModelInstallJob) {
+    if (job.state === 'failed') {
+      return job.downloaded_bytes > 0 && job.total_bytes > 0
+        ? `Download failed · ${formatBytes(job.downloaded_bytes)} / ${formatBytes(job.total_bytes)}`
+        : 'Download failed';
+    }
+    if (job.state === 'cancelled') {
+      return job.downloaded_bytes > 0 && job.total_bytes > 0
+        ? `Download stopped · ${formatBytes(job.downloaded_bytes)} / ${formatBytes(job.total_bytes)}`
+        : 'Download stopped';
+    }
+    if (job.state === 'cleaned') return 'Partial files cleaned';
+    if (job.state === 'complete') return '100% · complete';
     const percent = installPercent(job);
     if (job.total_bytes > 0) {
       return `${percent}% · ${formatBytes(job.downloaded_bytes)} / ${formatBytes(job.total_bytes)}`;
     }
     if (job.downloaded_bytes > 0) return `${formatBytes(job.downloaded_bytes)} downloaded`;
-    if (job.state === 'failed') return 'Download failed';
-    if (job.state === 'cleaned') return 'Partial files cleaned';
-    if (job.state === 'complete') return '100% · complete';
     return job.state === 'queued' ? '0% · queued' : 'Connecting and checking package files…';
   }
 
@@ -909,6 +971,7 @@
 
   function supportsMaxTokens(entry: CatalogEntry) {
     if (entry.family === 'ming3_audio' && ['tts', 'clon'].includes(entry.task)) return false;
+    if (entry.family === 'cohere_asr2' && entry.task === 'align') return false;
     if (entry.request_options !== undefined) return entry.request_options.includes('max_tokens');
     return ['tts', 'clon', 'gen', 's2s', 'vdes'].includes(entry.task);
   }
@@ -975,33 +1038,38 @@
     return value === 'Ready' ? translate('status.ready') : value;
   }
 
-  async function refreshPackageSizes() {
-    if (!server?.ui_management || packageSizeRefreshInFlight) return;
-    packageSizeRefreshInFlight = true;
-    try {
-      const response = await modelPackageSizes();
-      packageSizeState = response.state;
-      if (response.data.length) {
-        packageSizes = Object.fromEntries(response.data.map((size) => [size.id, size]));
-        if (response.state === 'complete') reconcileSelectedPackageChoices(packageSizes);
-        if (selectedId && !directModelPath && !isConfiguredEntry(selected) && selected.install_packages?.length) {
-          modelPath = selectedModelPath(selected);
-          syncPackageSessionControls();
+  async function refreshPackageSizes(): Promise<void> {
+    if (!server?.ui_management) return;
+    if (packageSizeRefreshPromise) return packageSizeRefreshPromise;
+    packageSizeRefreshPromise = (async () => {
+      try {
+        const response = await modelPackageSizes();
+        packageSizeState = response.state;
+        if (response.data.length) {
+          packageSizes = Object.fromEntries(response.data.map((size) => [size.id, size]));
+          if (response.state === 'running' || response.state === 'complete') {
+            reconcileSelectedPackageChoices(packageSizes);
+          }
+          if (selectedId && !directModelPath && !isConfiguredEntry(selected) && selected.install_packages?.length) {
+            modelPath = selectedModelPath(selected);
+            syncPackageSessionControls();
+          }
         }
+        const inventoryPending = response.state === 'idle' || response.state === 'running' || response.data.length === 0;
+        if (inventoryPending && packageSizePoll === null) {
+          packageSizePoll = window.setInterval(refreshPackageSizes, 1000);
+        } else if (!inventoryPending && packageSizePoll !== null) {
+          window.clearInterval(packageSizePoll);
+          packageSizePoll = null;
+        }
+      } catch (error) {
+        packageSizeState = 'failed';
+        log(`Package sizes unavailable: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        packageSizeRefreshPromise = null;
       }
-      const inventoryPending = response.state === 'idle' || response.state === 'running' || response.data.length === 0;
-      if (inventoryPending && packageSizePoll === null) {
-        packageSizePoll = window.setInterval(refreshPackageSizes, 1000);
-      } else if (!inventoryPending && packageSizePoll !== null) {
-        window.clearInterval(packageSizePoll);
-        packageSizePoll = null;
-      }
-    } catch (error) {
-      packageSizeState = 'failed';
-      log(`Package sizes unavailable: ${error instanceof Error ? error.message : error}`);
-    } finally {
-      packageSizeRefreshInFlight = false;
-    }
+    })();
+    return packageSizeRefreshPromise;
   }
 
   function openModelsPage() {
@@ -1027,6 +1095,10 @@
     if (entry.id === selectedId) {
       directModelPath = false;
       modelPath = selectedModelPath(entry);
+      if (entry.family === 'yue2') {
+        importedSessionOptions = { ...(selectedPackageChoice(entry)?.session_options || {}) };
+        editedPackageOptions = new Set();
+      }
       syncPackageSessionControls();
     }
   }
@@ -1165,6 +1237,8 @@
       packageSizes = {};
       packageSizeState = 'idle';
       refreshedInstallFinishes = {};
+      reportedInstallFailures = {};
+      dismissedInstallFailures = {};
       if (installPoll !== null) {
         window.clearInterval(installPoll);
         installPoll = null;
@@ -1210,39 +1284,94 @@
     folderBrowserOpen = false;
   }
 
+  function syncYue2DownloadedWeights() {
+    if (selected?.family !== 'yue2') return;
+    const uiManaged = Boolean(server?.ui_management && !isConfiguredEntry(selected) && !directModelPath);
+    if (!uiManaged) return;
+    const resident = loadedModels.find((model) => model.id === selectedId && model.loaded);
+    const installPackages = selected.install_packages || [];
+    const packageOptions = selectedPackageChoice(selected)?.session_options || {};
+    let changed = false;
+    let editedChanged = false;
+    const next = { ...advancedValues };
+    const nextEdited = new Set(editedPackageOptions);
+    for (const spec of paramSpecs) {
+      if (spec.name !== 'main_gguf' && spec.name !== 'vae_gguf') continue;
+      const key = spec.session_option || spec.name;
+      const state = resolveYue2ComponentChoices(spec, installPackages, packageSizes, {
+        uiManaged,
+        residentValue: resident?.session_options?.[key]
+      });
+      if (!state.filtered) continue;
+      const current = String(next[spec.name] ?? '');
+      const valid = pickYue2WeightValue(current, spec, state.choices);
+      if (valid !== current) {
+        next[spec.name] = valid;
+        changed = true;
+      }
+      const packageValue = importedSessionOptions[key] ?? packageOptions[key];
+      if (packageValue !== undefined && !state.choices.includes(packageValue) && !nextEdited.has(key)) {
+        nextEdited.add(key);
+        editedChanged = true;
+      }
+    }
+    if (changed) advancedValues = next;
+    if (editedChanged) editedPackageOptions = nextEdited;
+  }
+
   function syncPackageSessionControls() {
     if (directModelPath) return;
     const options = selectedPackageChoice(selected)?.session_options || {};
-    if (!Object.keys(options).length) return;
-    const next = { ...advancedValues };
-    for (const spec of paramSpecs.filter(spec => spec.scope === 'session')) {
-      const key = spec.session_option || spec.name;
-      if (options[key] === undefined || editedPackageOptions.has(key)) continue;
-      const value = importedSessionOptions[key] ?? options[key];
-      next[spec.name] = spec.type === 'bool' ? value === 'true'
-        : ['number', 'slider'].includes(spec.type) ? Number(value) : value;
+    if (Object.keys(options).length) {
+      const next = { ...advancedValues };
+      for (const spec of paramSpecs.filter(spec => spec.scope === 'session')) {
+        const key = spec.session_option || spec.name;
+        if (options[key] === undefined || editedPackageOptions.has(key)) continue;
+        const value = importedSessionOptions[key] ?? options[key];
+        next[spec.name] = spec.type === 'bool' ? value === 'true'
+          : ['number', 'slider'].includes(spec.type) ? Number(value) : value;
+      }
+      advancedValues = next;
     }
-    advancedValues = next;
+    syncYue2DownloadedWeights();
   }
 
-  function resetParams() {
-    importedSessionOptions = {};
+  function resetParams(packageChoice?: InstallPackageChoice) {
+    const sessionOptions = selected?.family === 'yue2'
+      ? (packageChoice
+          ? withPackageLoadTarget(packageChoice, packageSizes[packageChoice.id]).session_options
+          : loadedModels.find(model => model.loaded && model.id === selectedId &&
+              catalogPathMatches(model.path, modelPath))?.session_options) || {}
+      : loadedModels.find(model => model.id === selectedId)?.session_options || {};
+    importedSessionOptions = selected?.family === 'yue2' ? { ...sessionOptions } : {};
     importedLoadOptions = {};
     editedPackageOptions = new Set();
     settingsReloadRequired = false;
-    const byId = parameterCatalog[selected?.id] || parameterCatalog[selected?.family] || [];
-    const replacements = modelStudioPanelFor(selected?.family, selected?.task)?.replacesGenericControls as GenericControlReplacements | undefined;
+    const standaloneYue2 = selected?.family === 'yue2' &&
+      (selected.download_id?.startsWith('yue2_rs_ftw_') || /yue2-rs-ftw-4\.6b-/i.test(modelPath));
+    const byId = (parameterCatalog[selected?.id] || parameterCatalog[selected?.family] || []).filter((spec) =>
+      !(standaloneYue2 && ['main_gguf', 'vae_gguf'].includes(spec.name)) &&
+      !(!standaloneYue2 && selected?.family === 'yue2' && spec.name === 'lyrics_guidance_scale'));
+    const replacements = modelStudioPanelFor(selected?.family, selected?.task, modelPath)?.replacesGenericControls as GenericControlReplacements | undefined;
     const hidesDurationSec = selected?.task === 'gen' && !replacements?.duration;
     paramSpecs = byId.filter((spec) =>
       !(['vibevoice', 'moss_ttsd'].includes(selected?.family) && spec.name === 'voice_samples') &&
       !(hidesDurationSec && spec.name === 'duration_sec'));
     advancedValues = Object.fromEntries(byId.map((spec) => [spec.name, spec.default ?? '']));
     syncPackageSessionControls();
-    const sessionOptions = loadedModels.find((model) => model.id === selectedId)?.session_options || {};
-    for (const spec of paramSpecs.filter((spec) => spec.group === 'lora')) {
+    for (const spec of paramSpecs.filter((spec) => spec.scope === 'session')) {
       const value = sessionOptions[spec.session_option || spec.name];
-      if (value !== undefined) advancedValues[spec.name] = value;
+      if (value === undefined) continue;
+      if (spec.type === 'bool') {
+        if (value === 'true' || value === 'false') advancedValues[spec.name] = value === 'true';
+      } else if (['number', 'slider'].includes(spec.type)) {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed)) advancedValues[spec.name] = parsed;
+      } else {
+        advancedValues[spec.name] = value;
+      }
     }
+    syncYue2DownloadedWeights();
     if (selected?.family === 'ace_step' && isConfiguredEntry(selected)) {
       const configured = loadedModels.find((model) => model.id === selectedId)?.session_options;
       advancedValues = { ...advancedValues,
@@ -1250,8 +1379,8 @@
         lora_scale: Number(configured?.['ace_step.lora_scale'] ?? 1) };
     }
     if (selected?.family in asrTokenDefaults) asrMaxTokens = asrTokenDefaults[selected.family];
-    if (['haas_asr', 'phonon2_asr', 'underdog_bark3', 'lfm_d1_omni', 'realtime_reuse'].includes(selected?.family)) language = '';
-    else if (selected?.family === 'nemotron_transcribe') language = 'auto';
+    if (['haas_asr', 'fluid_speech', 'phonon2_asr', 'underdog_bark3', 'lfm_d1_omni', 'realtime_reuse'].includes(selected?.family)) language = '';
+    else if (['nemotron_transcribe', 'cohere_asr2'].includes(selected?.family)) language = 'auto';
     else if (selected?.family === 'confucius4_r2t2') language = 'Auto';
     else if (['owsm', 'owsm_ctc', 'index_echo', 'audio_flamingo', 'kugelaudio', 'smart_turn', 'reuse', 'sidon', 'hviske_asr_v6', 'voxtral_tts'].includes(selected?.family)) language = '';
     else if (selected?.family in asrLanguages) language = 'en';
@@ -1260,7 +1389,7 @@
       duration = 15;
       advancedValues = { ...advancedValues, num_frames: miniMaxFramesForDuration(duration), dit_acceleration: 'none' };
     } else if (selected?.task === 'gen') {
-      duration = ['magenta_realtime_2', 'moss_soundeffect'].includes(selected.family) ? 10 : 30;
+      duration = ['magenta_realtime_2', 'magenta_realtime_3', 'moss_soundeffect'].includes(selected.family) ? 10 : 30;
     }
     if (selected?.family === 'yue2') {
       if (isConfiguredEntry(selected)) {
@@ -1346,7 +1475,7 @@
     }
   }
 
-  function chooseModel(id: string) {
+  function chooseModel(id: string, packageChoice?: InstallPackageChoice) {
     historyError = '';
     if (!id) {
       clearModelSelection();
@@ -1365,7 +1494,7 @@
     modelPath = selectedModelPath(next);
     chunkBudget = defaultChunkBudget(next.family);
     localStorage.setItem('audiocpp.ui.model', id);
-    resetParams();
+    resetParams(packageChoice);
     status = tr('status.ready');
     inspectPath();
     refreshConfiguredVoices();
@@ -1471,6 +1600,23 @@
     }
   }
 
+  async function reloadForSettings() {
+    if (loadingModel || running || modelPanelUploading || !selectedId || isConfiguredEntry(selected)) return;
+    loadingModel = true;
+    try {
+      if (selectedResident) {
+        await unloadModel(selectedId);
+        await refresh();
+      }
+      await doLoad();
+      settingsReloadRequired = false;
+    } catch {
+      // doLoad already populates status, errorStatus, and logs.
+    } finally {
+      loadingModel = false;
+    }
+  }
+
   async function toggleStudioPackage(choice: InstallPackageChoice) {
     if (loadingModel || !packageIsAvailable(selected, choice)) return;
     if (packageIsResident(selected, choice)) {
@@ -1496,9 +1642,10 @@
 
   async function stagedPath(file: File | null): Promise<string | undefined> {
     if (!file) return undefined;
-    const targetSampleRate = selected.family === 'rosvot' ? 24000 : selected.task === 'sep' || selected.family === 'apollo'
+    const targetSampleRate = selected.family === 'beat_this' ? 22050
+      : selected.family === 'rosvot' ? 24000 : selected.task === 'sep' || selected.family === 'apollo'
       ? 44100
-      : ['asr', 'vad', 'diar', 'align', 'midi', 'wake', 'cls'].includes(selected.task) ? 16000 : undefined;
+      : ['asr', 'vad', 'diar', 'align', 'spk', 'midi', 'wake', 'cls'].includes(selected.task) ? 16000 : undefined;
     const wav = await browserDecodeToWav(file, targetSampleRate);
     return uploadWav(wav, aborter?.signal);
   }
@@ -1535,6 +1682,8 @@
       .filter(([name, value]) => {
         const spec = paramSpecs.find((candidate) => candidate.name === name);
         if (spec?.scope === 'session') return false;
+        if ((selected.family === 'ace_music' || usesYue2Request) && name === 'stop_after' && useStreamOutput) return false;
+        if (selected.family === 'ace_music' && name === 'abc' && !String(value).trim()) return false;
         if (value === '' && spec && spec.default === undefined) return false;
         if (selected?.family === 'canary_asr' && name === 'target_language' && value === '') return false;
         if (selected?.family === 'universr' && name === 'input_sample_rate' && value === '') return false;
@@ -1576,6 +1725,8 @@
     outputSettings = null;
     selectedGenerationId = null;
     outputModelId = '';
+    autoSaveNotice = '';
+    autoSaveWarning = '';
   }
 
   function releaseGeneration(entry: GenerationHistoryEntry) {
@@ -2045,15 +2196,86 @@
       ensureLoaded: (mode) => ensurePanelLoaded(modelId, mode)
     });
     clearOutput();
-    if (outcome.audio) outputAudio = [{ id: 'reply', url: URL.createObjectURL(outcome.audio) }];
+    if (outcome.audio) outputAudio = [{ id: 'reply', url: URL.createObjectURL(outcome.audio), blob: outcome.audio }];
     outputText = outcome.text;
     outputJson = outcome.json;
     outputArtifacts = outcome.artifacts || [];
     outputModelId = modelId;
+    await autoSaveGeneration({
+      modelId,
+      audio: outputAudio,
+      artifacts: outputArtifacts
+    });
     warningStatus = '';
     errorStatus = '';
     status = tr('status.completeIn', { seconds: ((performance.now() - started) / 1000).toFixed(2) });
     log(status);
+  }
+
+  function setAutoSaveEnabled(enabled: boolean) {
+    try {
+      updateUiConfiguration({ autoSave: enabled });
+    } catch (error) {
+      uiConfigurationError.set(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function autoSaveGeneration(params: {
+    modelId: string;
+    audio: AudioOutput[];
+    artifacts: Array<{ id: string; url: string; extension: string; mime: string; blob?: Blob }>;
+    settingsJson?: string;
+  }) {
+    autoSaveNotice = '';
+    autoSaveWarning = '';
+    if (!$uiConfiguration.autoSave) return;
+    if (!params.audio.length && !params.artifacts.length) return;
+    try {
+      const stem = `${sanitizeFilenameSegment(params.modelId, 'output')}-${formatAutoSaveTimestamp()}`;
+      const files: AutoSaveFile[] = [];
+      for (const item of params.audio) {
+        const blob = item.blob ?? dataUrlToBlob(item.url, 'audio/wav');
+        if (!blob) throw new Error(`Audio output "${item.id}" is unavailable for auto-save.`);
+        files.push({
+          filename: `${stem}-${sanitizeFilenameSegment(item.id, 'audio')}.wav`,
+          blob
+        });
+      }
+      for (const artifact of params.artifacts) {
+        const blob = artifact.blob ?? dataUrlToBlob(artifact.url, artifact.mime);
+        if (!blob) throw new Error(`Artifact "${artifact.id}" is unavailable for auto-save.`);
+        files.push({
+          filename: `${stem}-${sanitizeFilenameSegment(artifact.id, 'artifact')}.${sanitizeFilenameSegment(artifact.extension, 'bin')}`,
+          blob
+        });
+      }
+      if ($uiConfiguration.autoSaveSettings && params.settingsJson) {
+        files.push({
+          filename: `${stem}.settings.json`,
+          blob: new Blob([params.settingsJson], { type: 'application/json' })
+        });
+      }
+      const saved = await autoSaveFiles(files);
+      if (saved.warning) {
+        autoSaveWarning = saved.warning;
+        log(`Auto-save warning: ${saved.warning}`);
+      }
+      if (saved.savedFiles.length) {
+        const formatCount = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
+        if (saved.method === 'partial' && saved.folderName) {
+          autoSaveNotice = `Auto-saved ${formatCount(saved.directoryFiles.length)} to ${saved.folderName} and ${formatCount(saved.downloadedFiles.length)} to Downloads`;
+        } else if (saved.method === 'directory' && saved.folderName) {
+          autoSaveNotice = `Auto-saved ${formatCount(saved.savedFiles.length)} to ${saved.folderName}`;
+        } else {
+          autoSaveNotice = `Auto-saved ${formatCount(saved.savedFiles.length)} to Downloads`;
+        }
+        log(`${autoSaveNotice}: ${saved.savedFiles.join(', ')}`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      autoSaveWarning = `Auto-save failed: ${reason}`;
+      log(autoSaveWarning);
+    }
   }
 
   function playLiveAudio() {
@@ -2065,7 +2287,7 @@
         await playback.begin();
         for (const audio of pending) {
           if (generation !== playbackGeneration) return;
-          await playback.push(audio);
+          await playback.push(audio, true);
           if (generation !== playbackGeneration) return;
           streamedAudioPlayed = true;
         }
@@ -2100,7 +2322,7 @@
         }
         try {
           await livePlaybackStart;
-          await playback.push(base64Bytes(audio).buffer);
+          await playback.push(base64Bytes(audio).buffer, true);
           streamedAudioPlayed = true;
         }
         catch (error) {
@@ -2135,11 +2357,16 @@
     streamedAudioPlayed = false;
     liveText = '';
     playbackWarning = '';
+    autoSaveNotice = '';
+    autoSaveWarning = '';
     playback.stop();
     // Resume synchronously from the Generate gesture, before uploads/loading.
     if (autoPlayOutput) {
       try { void playback.begin().catch(error => { playbackWarning = String(error); }); }
       catch (error) { playbackWarning = String(error); }
+    }
+    if (!usesPanelRequest && $uiConfiguration.autoSave && $autoSaveDirectory.permission === 'prompt') {
+      await ensureAutoSavePermissionOnUserGesture();
     }
     running = true;
     aborter = new AbortController();
@@ -2229,7 +2456,7 @@
           options.video = await uploadFile(videoFile, aborter?.signal);
         }
         const audio = acceptsSource ? await stagedPath(sourceFile) : undefined;
-      const voiceRef = needsVoice && !usesVibeVoiceSpeakerFiles && !(usesBuiltInVoiceSelector && quickStartVoice)
+      const voiceRef = (needsVoice || selected.family === 'magenta_realtime_3') && !usesVibeVoiceSpeakerFiles && !(usesBuiltInVoiceSelector && quickStartVoice)
         ? await stagedPath(voiceFile) : undefined;
 
       if (['tts', 'clon', 'vdes'].includes(selected.task)) {
@@ -2247,8 +2474,8 @@
         const effectiveChunkBudget = Math.max(40, chunkBudget);
         if (selected.family === 'voxcpm2') options.text_chunk_size = effectiveChunkBudget;
         // Keep model-owned voice conditioning across chunks inside one request.
-        if (['ming3_tts', 'zonos2', 'zonos3', 'm5_tts', 'voxmel_tts', 'tiny_voca'].includes(selected.family) && longText) options.text_chunk_size = effectiveChunkBudget;
-        const chunks = longText && selected.task !== 'vdes' && !['moss_ttsd', 'ming3_tts', 'zonos2', 'zonos3', 'm5_tts', 'voxmel_tts', 'tiny_voca'].includes(selected.family)
+        if (['ming3_tts', 'zonos2', 'zonos3', 'm5_tts', 'voxmel_tts', 'tiny_voca', 'longcat_audiodit2'].includes(selected.family) && longText) options.text_chunk_size = effectiveChunkBudget;
+        const chunks = longText && selected.task !== 'vdes' && !['moss_ttsd', 'ming3_tts', 'zonos2', 'zonos3', 'm5_tts', 'voxmel_tts', 'tiny_voca', 'longcat_audiodit2'].includes(selected.family)
           ? splitTtsChunks(text, effectiveChunkBudget)
           : [text];
         const audioChunks: Blob[] = [];
@@ -2260,15 +2487,15 @@
           const body: Record<string, unknown> = {
             model: selected.id,
             input: chunks[index],
-            language: ['moss_ttsd', 'moss_voicegen'].includes(selected.family) ? mossLanguage : language,
-            seed: chunkSeed(resolvedSeed, index),
+            language: selected.family === 'longcat_audiodit2' ? undefined : ['moss_ttsd', 'moss_voicegen'].includes(selected.family) ? mossLanguage : language,
+            seed: selected.family === 'chotu_tts' ? undefined : chunkSeed(resolvedSeed, index),
             options
           };
           if (supportsMaxTokens(selected) && !['kugelaudio', 'voxtral_tts'].includes(selected.family)) body.max_tokens = maxTokens;
           if (voiceRef) body.voice_ref = voiceRef;
           else if (quickStartVoice) body.voice = demoVoiceSources[quickStartVoice] || quickStartVoice;
           else if (selected.default_voice) body.voice = selected.default_voice;
-          if (referenceText.trim() && supportsRequestOption(selected, 'reference_text')) {
+          if (needsVoice && referenceText.trim() && supportsRequestOption(selected, 'reference_text')) {
             body.reference_text = referenceText;
           }
           if (selected.task === 'vdes' && instructions.trim()) {
@@ -2306,7 +2533,7 @@
         }
         const merged = await concatenateAudioBlobs(audioChunks);
         nextPlaybackAudio = merged;
-        nextAudio = [{ id: chunks.length > 1 ? 'merged' : 'output', url: URL.createObjectURL(merged) }];
+        nextAudio = [{ id: chunks.length > 1 ? 'merged' : 'output', url: URL.createObjectURL(merged), blob: merged }];
         nextJson = JSON.stringify({
           seed: resolvedSeed,
           chunks: chunks.length,
@@ -2325,7 +2552,7 @@
           text: context,
           options
         };
-        const detail = ['owsm', 'crisperwhisper', 'haas_asr', 'phonon2_asr', 'underdog_bark3', 'nemotron_transcribe'].includes(selected.family) &&
+        const detail = ['owsm', 'crisperwhisper', 'haas_asr', 'fluid_speech', 'phonon2_asr', 'underdog_bark3', 'nemotron_transcribe', 'cohere_asr2'].includes(selected.family) &&
           (options.return_timestamps === true || options.diarization === true);
         const streamBody = { model: selected.id, request: { text: context, audio, language, options } };
         submittedRequests.push({
@@ -2340,16 +2567,16 @@
       } else {
         if (needsSource && !audio) throw new StatusWarning('Choose a source audio file.');
         const request: Record<string, unknown> = { options };
-        if (['gen', 's2s', 'align'].includes(selected.task) && text.trim() && !usesYue2Request && !usesFixedChatPrompt && !['apollo', 'universr', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon', 'mossformer2'].includes(selected.family)) request.text = text;
-        if (['gen', 's2s', 'align'].includes(selected.task) && language.trim() && !usesYue2Request && !['apollo', 'universr', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon'].includes(selected.family)) request.language = language;
+        if (['gen', 's2s', 'align'].includes(selected.task) && text.trim() && !usesYue2Request && !usesFixedChatPrompt && !['apollo', 'overtone', 'universr', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon', 'mossformer2'].includes(selected.family)) request.text = text;
+        if (['gen', 's2s', 'align'].includes(selected.task) && language.trim() && !usesYue2Request && !['apollo', 'overtone', 'universr', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon', 'haru', 'magenta_realtime_3'].includes(selected.family)) request.language = language;
         if (selected.task === 'gen') {
           if (usesYue2Request) {
             request.lyrics = lyrics.trim();
           } else {
             const resolvedText = requestText();
             if (resolvedText) request.text = resolvedText;
-            if (lyrics.trim() && selected.family !== 'moss_soundeffect') request.lyrics = lyrics;
-            if (!isFireRedAudioEdit && selected.family !== 'auk') {
+            if (lyrics.trim() && !['moss_soundeffect', 'magenta_realtime_3'].includes(selected.family)) request.lyrics = lyrics;
+            if (!isFireRedAudioEdit && selected.family !== 'auk' && !(selected.family === 'magenta_realtime_3' && audio)) {
               options.duration_sec = duration;
             }
           }
@@ -2373,14 +2600,18 @@
             ? `<base64 data: ${value.length} chars>` : value, 2);
         if (typeof result.audio === 'string') {
           nextPlaybackAudio = result.audio;
-          nextAudio = [{ id: 'output', url: base64AudioUrl(result.audio) }];
+          const blob = base64AudioBlob(result.audio);
+          nextAudio = [{ id: 'output', url: URL.createObjectURL(blob), blob }];
         }
         if (Array.isArray(result.named_audio_outputs)) {
           for (const output of nextAudio) URL.revokeObjectURL(output.url);
           nextAudio = result.named_audio_outputs
             .filter((entry): entry is { id: string; audio: string } =>
               typeof entry?.id === 'string' && typeof entry?.audio === 'string')
-            .map((entry) => ({ id: entry.id, url: base64AudioUrl(entry.audio) }));
+            .map((entry) => {
+              const blob = base64AudioBlob(entry.audio);
+              return { id: entry.id, url: URL.createObjectURL(blob), blob };
+            });
           const primary = result.named_audio_outputs.find((entry) =>
             typeof entry?.id === 'string' && typeof entry?.audio === 'string');
           nextPlaybackAudio = primary?.audio;
@@ -2388,19 +2619,23 @@
         if (Array.isArray(result.artifacts)) {
           if (selected.family === 'liveavatar') {
             status = 'Encoding LiveAvatar MP4 in browser…';
-            const prepared = await prepareRgb24Output(result, liveAvatarDrivingAudio, 'LiveAvatar', 'liveavatar');
+            const prepared = await prepareRgb24Output(result, liveAvatarDrivingAudio, 'LiveAvatar', 'liveavatar', 'opus');
             nextArtifacts = prepared.artifacts;
             if (prepared.warning) log(prepared.warning);
           } else {
             nextArtifacts = result.artifacts
               .filter((entry): entry is { id: string; payload: string; meta?: Record<string, string> } =>
                 typeof entry?.id === 'string' && typeof entry?.payload === 'string')
-              .map((entry) => ({
-              id: entry.id,
-              extension: entry.meta?.extension || (entry.meta?.format === 'midi' ? 'mid' : 'bin'),
-              mime: entry.meta?.mime || 'application/octet-stream',
-              url: `data:${entry.meta?.mime || 'application/octet-stream'};base64,${entry.payload}`
-            }));
+              .map((entry) => {
+                const mime = entry.meta?.mime || 'application/octet-stream';
+                return {
+                  id: entry.id,
+                  extension: entry.meta?.extension || (entry.meta?.format === 'midi' ? 'mid' : 'bin'),
+                  mime,
+                  url: `data:${mime};base64,${entry.payload}`,
+                  blob: new Blob([base64Bytes(entry.payload)], { type: mime })
+                };
+              });
           }
         }
       }
@@ -2436,6 +2671,12 @@
       }
       historyError = '';
       outputCommitted = true;
+      await autoSaveGeneration({
+        modelId: outputModelId,
+        audio: nextAudio,
+        artifacts: nextArtifacts,
+        settingsJson
+      });
       if (autoPlayOutput && !streamedAudioPlayed && !playbackWarning && nextPlaybackAudio) {
         try {
           await playback.push(typeof nextPlaybackAudio === 'string'
@@ -2508,17 +2749,37 @@
     if (!server?.ui_management) return;
     try {
       const jobs = await modelInstallJobs();
-      const incoming = Object.fromEntries(jobs.map((job) => {
+      const incoming: Record<string, ModelInstallJob> = {};
+      for (const job of jobs) {
+        const failureKey = job.finished_at_ms || -1;
+        if (job.state === 'failed' && dismissedInstallFailures[job.id] === failureKey) {
+          continue;
+        }
         const local = installJobs[job.id];
-        return [job.id, {
+        incoming[job.id] = {
           ...job,
           total_bytes: job.total_bytes || local?.total_bytes || 0
-        }];
-      }));
+        };
+      }
       // Preserve a just-created local job if a status request races the server's
       // worker registration. This keeps the progress row visible from the click
       // until the authoritative job appears in a later poll.
       installJobs = { ...installJobs, ...incoming };
+      for (const job of Object.values(incoming)) {
+        if (job.state !== 'failed') continue;
+        const failureKey = job.finished_at_ms || -1;
+        if (reportedInstallFailures[job.id] === failureKey) continue;
+        reportedInstallFailures = { ...reportedInstallFailures, [job.id]: failureKey };
+        const owner = catalog.find((entry) => entry.install_packages?.some((choice) => choice.id === job.id));
+        const choice = owner?.install_packages?.find((candidate) => candidate.id === job.id);
+        const targetLabel = owner
+          ? `${owner.display_name}${choice ? ` ${choice.label}` : ''}`
+          : job.id;
+        const reason = job.message?.trim() || 'Model installation failed';
+        status = `${targetLabel} download failed: ${reason}`;
+        errorStatus = status;
+        log(status);
+      }
       let refreshInventory = false;
       for (const entry of catalog) {
         let newlyCompleted = false;
@@ -2568,7 +2829,13 @@
     );
     if (!confirmed) return;
     rememberPackageChoice(entry, choice);
+    if (choice.id in dismissedInstallFailures) {
+      const nextDismissed = { ...dismissedInstallFailures };
+      delete nextDismissed[choice.id];
+      dismissedInstallFailures = nextDismissed;
+    }
     status = `Starting ${choice.label} installation for ${entry.display_name}...`;
+    errorStatus = '';
     const expectedBytes = packageSizes[choice.id]?.size_bytes || 0;
     installJobs = {
       ...installJobs,
@@ -2594,26 +2861,42 @@
         [job.id]: { ...job, total_bytes: job.total_bytes || expectedBytes }
       };
       await refreshInstallJobs();
-      status = `${entry.display_name} ${choice.label} installation is running in the background.`;
-      log(status);
+      if (installJobs[choice.id]?.state !== 'failed') {
+        status = `${entry.display_name} ${choice.label} installation is running in the background.`;
+        log(status);
+      }
     } catch (error) {
-      status = error instanceof Error ? error.message : String(error);
+      const reason = error instanceof Error ? error.message : String(error);
+      const finishedAt = Date.now();
+      status = `${entry.display_name} ${choice.label} download failed: ${reason}`;
+      errorStatus = status;
+      reportedInstallFailures = { ...reportedInstallFailures, [choice.id]: finishedAt };
       installJobs = {
         ...installJobs,
         [choice.id]: {
           id: choice.id,
           state: 'failed',
-          message: status,
+          message: reason,
           exit_code: -1,
           downloaded_bytes: 0,
-          total_bytes: 0,
+          total_bytes: expectedBytes,
           progress_percent: -1,
           started_at_ms: 0,
-          finished_at_ms: Date.now()
+          finished_at_ms: finishedAt
         }
       };
-      log(`Installer failed to start: ${status}`);
+      log(status);
     }
+  }
+
+  function dismissInstallFailure(job: ModelInstallJob) {
+    dismissedInstallFailures = {
+      ...dismissedInstallFailures,
+      [job.id]: job.finished_at_ms || -1
+    };
+    const nextJobs = { ...installJobs };
+    delete nextJobs[job.id];
+    installJobs = nextJobs;
   }
 
 
@@ -2735,6 +3018,7 @@
       uiConfigurationError.set(error instanceof Error ? error.message : String(error));
       log(`Configuration could not be loaded: ${error instanceof Error ? error.message : error}`);
     }
+    void loadAutoSaveDirectory();
     await clearLegacyUiCaches();
     themePreferenceQuery = window.matchMedia('(prefers-color-scheme: dark)');
     systemPrefersDark = themePreferenceQuery.matches;
@@ -3018,6 +3302,9 @@
               {paramSpecs}
               {advancedValues}
               catalogEntries={activeCatalog}
+              installPackages={selected?.install_packages || []}
+              {packageSizes}
+              uiManaged={Boolean(server?.ui_management && !isConfiguredEntry(selected) && !directModelPath)}
               {loadedModels}
               {server}
               modelId={selected.id}
@@ -3041,7 +3328,7 @@
               setSourceFile={(file: File | null) => sourceFile = file}
               startSourceRecording={() => startRecording('source')}
               stopSourceRecording={stopRecording} />
-        {:else if selected.task === 'gen' && selected.family !== 'moss_soundeffect'}
+        {:else if selected.task === 'gen' && !['moss_soundeffect', 'magenta_realtime_3'].includes(selected.family)}
           <label for="lyrics">{tr('request.lyrics')} <span>{lyricsRequired ? tr('voice.required') : tr('request.optional')}</span></label>
           <textarea id="lyrics" rows="3" bind:value={lyrics} required={lyricsRequired}
             aria-required={lyricsRequired} placeholder="[Verse]…"></textarea>
@@ -3059,7 +3346,7 @@
         {/if}
 
         <div class="field-grid">
-          {#if ['tts', 'clon', 'asr', 'gen', 's2s', 'align', 'vdes'].includes(selected.task) && !replacesGenericControls.language && !['apollo', 'universr', 'moss_transcribe_diarize', 'builtin_audio_utils', 'sam_audio', 'samsone', 'gigaam_asr', 'maya1', 'owsm', 'owsm_ctc', 'index_echo', 'audio_flamingo', 'kugelaudio', 'reuse', 'realtime_reuse', 'voice_isolator', 'haas_asr', 'phonon2_asr', 'underdog_bark3', 'sidon', 'hviske_asr_v6', 'voxtral_tts', 'zonos2', 'zonos3'].includes(selected.family)}
+          {#if ['tts', 'clon', 'asr', 'gen', 's2s', 'align', 'vdes'].includes(selected.task) && !replacesGenericControls.language && !['apollo', 'overtone', 'universr', 'moss_transcribe_diarize', 'builtin_audio_utils', 'sam_audio', 'samsone', 'gigaam_asr', 'maya1', 'owsm', 'owsm_ctc', 'index_echo', 'audio_flamingo', 'kugelaudio', 'reuse', 'realtime_reuse', 'voice_isolator', 'haas_asr', 'fluid_speech', 'phonon2_asr', 'underdog_bark3', 'sidon', 'hviske_asr_v6', 'voxtral_tts', 'zonos2', 'zonos3', 'longcat_audiodit2', 'haru', 'magenta_realtime_3'].includes(selected.family)}
             <div>
               <label for="language">{tr('request.language')} {#if !asrLanguages[selected.family]}<span>{tr('request.autoLanguage')}</span>{/if}</label>
               {#if ['moss_ttsd', 'moss_voicegen'].includes(selected.family)}
@@ -3073,28 +3360,28 @@
               {/if}
             </div>
           {/if}
-          {#if ['tts', 'clon', 'gen', 's2s', 'vdes'].includes(selected.task) && !replacesGenericControls.seed && !['apollo', 'builtin_audio_utils', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon', 'mossformer2'].includes(selected.family)}
+          {#if ['tts', 'clon', 'gen', 's2s', 'vdes'].includes(selected.task) && !replacesGenericControls.seed && !['chotu_tts', 'apollo', 'builtin_audio_utils', 'reuse', 'realtime_reuse', 'voice_isolator', 'sidon', 'mossformer2'].includes(selected.family)}
             <div>
               <label for="seed">{tr('request.seed')} <span>{tr('request.randomSeed')}</span></label>
               <input id="seed" type="number" min="-1" max="4294967295" step="1" bind:value={seed} />
             </div>
           {/if}
-          {#if supportsMaxTokens(selected) && !['kugelaudio', 'crisperwhisper', 'audio_flamingo', 'owsm', 'hviske_asr_v6', 'voxtral_tts', 'haas_asr', 'phonon2_asr', 'underdog_bark3', 'nemotron_transcribe'].includes(selected.family)}
+          {#if supportsMaxTokens(selected) && !['kugelaudio', 'crisperwhisper', 'audio_flamingo', 'owsm', 'hviske_asr_v6', 'voxtral_tts', 'haas_asr', 'fluid_speech', 'phonon2_asr', 'underdog_bark3', 'nemotron_transcribe'].includes(selected.family)}
             <div>
               <label for="tokens">{tr('request.maxTokens')}</label>
               {#if selected.family in asrTokenDefaults}
                 <input id="tokens" type="number" min={selected.family === 'canary_asr' ? 0 : 1}
-                  max={selected.family === 'canary_asr' ? 1015 : selected.family === 'cohere_asr' ? 1014 : undefined}
+                  max={selected.family === 'canary_asr' ? 1015 : selected.family === 'cohere_asr' ? 1014 : selected.family === 'cohere_asr2' ? 4090 : undefined}
                   bind:value={asrMaxTokens} />
               {:else}
                 <input id="tokens" type="number" min="1" bind:value={maxTokens} />
               {/if}
             </div>
           {/if}
-          {#if selected.task === 'gen' && !replacesGenericControls.duration}
+          {#if selected.task === 'gen' && !replacesGenericControls.duration && !(selected.family === 'magenta_realtime_3' && sourceFile)}
             <div>
               <label for="duration">{tr('request.duration')}{#if allowsAutoDuration} <span>{tr('request.autoDuration')}</span>{/if}</label>
-              <input id="duration" type="number" min={selected.family === 'moss_soundeffect' ? 0.1 : allowsAutoDuration ? -1 : 1} max={selected.family === 'moss_soundeffect' ? 30 : undefined} step="0.1" value={duration}
+              <input id="duration" type="number" min={selected.family === 'magenta_realtime_3' ? 0.04 : selected.family === 'moss_soundeffect' ? 0.1 : selected.family === 'ace_music' ? 0.08 : allowsAutoDuration ? -1 : 1} max={selected.family === 'moss_soundeffect' ? 30 : selected.family === 'ace_music' ? 600 : undefined} step={selected.family === 'magenta_realtime_3' ? 0.04 : selected.family === 'ace_music' ? 0.08 : 0.1} value={duration}
                 on:input={(event) => setDuration(event.currentTarget.valueAsNumber)} />
               {#if selected.family === 'minimax_h3'}
                 <small>{tr('request.minimaxFrames', { frames: Number(advancedValues.num_frames || 0) })}</small>
@@ -3105,7 +3392,7 @@
 
             {#if acceptsSource && selected.family !== 'liveavatar'}
               <section class="studio-input-section">
-              <label class="studio-section-label" for="source"><AudioLines size={17} />{tr('request.sourceAudio')} <span>{needsSource ? '' : `(${tr('request.optional')})`}</span></label>
+              <label class="studio-section-label" for="source"><AudioLines size={17} />{selected.family === 'magenta_realtime_3' ? 'Track to accompany' : tr('request.sourceAudio')} <span>{needsSource ? '' : `(${tr('request.optional')})`}</span></label>
               <input id="source" class="file file-native" type="file" accept="audio/*"
                 bind:this={sourceInput}
                 on:change={(event) => sourceFile = event.currentTarget.files?.[0] || null} />
@@ -3182,7 +3469,7 @@
                   on:change={(event) => chooseVoiceReference(event.currentTarget.files?.[0] || null)} />
                 <label class="file-picker" for="voice"><FolderOpen size={16} /><strong>{tr('file.choose')}</strong><span>{voiceFile?.name || tr('file.none')}</span></label>
               </div>
-              {#if selected.family !== 'auk'}
+              {#if !['auk', 'haru'].includes(selected.family)}
                 <div>
                   <label for="reference-file">{tr('voice.referenceText')} <span>.txt</span></label>
                   <input id="reference-file" class="file file-native" type="file" accept=".txt,text/plain"
@@ -3210,7 +3497,7 @@
           {/if}
           {#if !usesBuiltInVoiceSelector || !quickStartVoice}
             <MediaPreview file={voiceFile} kind="audio" label={tr('file.preview')} />
-            {#if selected.family !== 'auk'}
+            {#if !['auk', 'haru'].includes(selected.family)}
               <label for="reference">{tr('voice.transcript')}
                 <span>{referenceTextRequired ? tr('voice.requiredClone') : tr('voice.recommendedClone')}</span>
               </label>
@@ -3218,6 +3505,18 @@
                 placeholder={tr('voice.transcriptPlaceholder')}></textarea>
             {/if}
           {/if}
+          </section>
+        {/if}
+
+        {#if selected.family === 'magenta_realtime_3'}
+          <section class="studio-input-section">
+            <label class="studio-section-label" for="style-audio">Style reference audio <span>{tr('request.optional')}</span></label>
+            <input id="style-audio" class="file file-native" type="file" accept="audio/*" bind:this={voiceInput}
+              on:change={(event) => chooseVoiceReference(event.currentTarget.files?.[0] || null)} />
+            <label class="file-picker" for="style-audio"><FolderOpen size={16} /><strong>{tr('file.choose')}</strong><span>{voiceFile?.name || tr('file.none')}</span></label>
+            <small>Replaces the text style prompt; the source track remains the accompaniment input.</small>
+            <div class="media-actions"><button type="button" disabled={!voiceFile} on:click={clearVoiceReference}>{tr('file.clear')}</button></div>
+            <MediaPreview file={voiceFile} kind="audio" label={tr('file.preview')} />
           </section>
         {/if}
 
@@ -3249,6 +3548,13 @@
                 placeholder={tr('voice.dialoguePlaceholder')}></textarea>
             {/if}
           </div>
+        {/if}
+
+        {#if selected.family === 'ace_music' || usesYue2Request}
+          {#key selected.id}
+            <MusicArtifacts ace={selected.family === 'ace_music'} streaming={useStreamOutput}
+              busy={running || loadingModel} bind:values={advancedValues} />
+          {/key}
         {/if}
 
         {#if loraParamSpecs.length}
@@ -3311,19 +3617,40 @@
           </details>
         {/if}
 
-        {#if !usesPanelRequest}
+        {#if !usesPanelRequest || selected.task !== 'asr'}
           <div class="studio-request-actions studio-playback-controls">
-            {#if canStreamOutput}
+            {#if !usesPanelRequest && canStreamOutput}
               <label class="toggle"><input type="checkbox" bind:checked={streamOutput} disabled={running} /><span></span>{tr('run.streamingMode')}</label>
             {/if}
             {#if selected.task !== 'asr'}
-              <label class="toggle"><input type="checkbox" bind:checked={autoplay} disabled={running} /><span></span>{tr('run.autoPlay')}</label>
+              {#if !usesPanelRequest}
+                <label class="toggle"><input type="checkbox" bind:checked={autoplay} disabled={running} /><span></span>{tr('run.autoPlay')}</label>
+              {/if}
+              <label class="toggle"><input type="checkbox" checked={$uiConfiguration.autoSave} on:change={(event) => setAutoSaveEnabled(event.currentTarget.checked)} disabled={running} /><span></span>{tr('run.autoSave')}</label>
+              {#if $uiConfiguration.autoSave && $autoSaveDirectory.folderName && $autoSaveDirectory.permission !== 'granted'}
+                <button type="button" disabled={running} on:click={() => void requestAutoSaveDirectoryPermission()}>{tr('configuration.grantAccess')}</button>
+              {/if}
             {/if}
-            {#if running && liveAudioReady && !livePlaybackStart}<button on:click={playLiveAudio}>{tr('run.playLive')}</button>{/if}
-            {#if playbackActive}<button on:click={() => playback.stop()}>{tr('run.stopPlayback')}</button>{/if}
+            {#if !usesPanelRequest && running && liveAudioReady && !livePlaybackStart}<button on:click={playLiveAudio}>{tr('run.playLive')}</button>{/if}
+            {#if !usesPanelRequest && playbackActive}<button on:click={() => playback.stop()}>{tr('run.stopPlayback')}</button>{/if}
           </div>
-          {#if running && liveText}<pre aria-live="polite" aria-label={tr('result.streamingText')}>{liveText}</pre>{/if}
-          {#if playbackWarning}<p role="status">{playbackWarning}</p>{/if}
+          {#if !usesPanelRequest && running && liveText}<pre aria-live="polite" aria-label={tr('result.streamingText')}>{liveText}</pre>{/if}
+          {#if !usesPanelRequest && playbackWarning}<p role="status">{playbackWarning}</p>{/if}
+        {/if}
+        {#if selectedId && selectedResident && selectedSessionDrift}
+          <div class="reload-prompt" role="status">
+            <div>
+              <strong>{tr('studio.reloadNeededTitle')}</strong>
+              <small>{tr(isConfiguredEntry(selected) ? 'studio.reloadConfiguredHint' : 'studio.reloadNeededHint')}</small>
+            </div>
+            {#if server?.ui_management && !isConfiguredEntry(selected)}
+              <button type="button" class="primary"
+                disabled={loadingModel || running || modelPanelUploading || installed === false || !packageLoadReady}
+                on:click={reloadForSettings}>
+                <RefreshCw size={14} />{loadingModel ? tr('studio.working') : tr('studio.reloadNow')}
+              </button>
+            {/if}
+          </div>
         {/if}
         <div class="runbar">
           <button class="run" disabled={!selectedId || running || loadingModel || rewritingCaption || restoringHistory || modelPanelUploading ||
@@ -3356,6 +3683,8 @@
           {#if outputSettings}<a class="settings-download" href={outputSettings.url} download={outputSettings.filename}>{tr('settings.save')}</a>{/if}
           {#if outputAudio.length}<span class="task-chip">{outputAudio.length} {outputAudio.length === 1 ? tr('result.track') : tr('result.tracks')}</span>{/if}
         </div>
+        {#if autoSaveWarning}<p class="auto-save-warning" role="status">{autoSaveWarning}</p>{/if}
+        {#if autoSaveNotice}<p class="auto-save-notice" role="status">{autoSaveNotice}</p>{/if}
         {#if outputAudio.length}
           <div class="audio-list">
             {#each outputAudio as output}
@@ -3430,12 +3759,12 @@
     <ModelLibrary search={modelSearch} task={modelTask} groups={modelGroups} {packageSizes} {installJobs} {packageSizeState}
       bind:modelsFolderInput {modelsFolder} {modelsFolderHistory} {defaultModelsFolder} {applyingModelsFolder} {modelsFolderIsDefault}
       {openFolderBrowser} {applyModelsFolder} {installPackage} {removePackage} {stopPackageDownload}
-      {cleanPartialDownload} {formatBytes} {installProgressLabel} {workflowForEntry}
+      {cleanPartialDownload} {dismissInstallFailure} {formatBytes} {installProgressLabel} {workflowForEntry}
       taskLabel={(entry) => localizedTaskLabel(entry.task, tr, entry)}
       workflows={workflowTabs.map((w) => ({ id: w.id, label: workflowLabel(w.id, w.filterLabel, tr) }))}
       openModel={(entry, choice) => {
         if (choice) rememberPackageChoice(entry, choice);
-        chooseModel(entry.id);
+        chooseModel(entry.id, choice);
         tab = 'studio';
       }}
     />

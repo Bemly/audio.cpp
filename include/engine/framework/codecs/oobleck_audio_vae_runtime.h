@@ -27,6 +27,14 @@ struct OobleckAudioVaeConfig {
     bool final_tanh = false;
     std::string encoder_prefix = "encoder";
     std::string decoder_prefix = "decoder";
+    // Additional residual units use repeated dilation cycles of 1, 3, 9.
+    int64_t decoder_pre_units = 0;
+    int64_t decoder_extra_units = 0;
+    // Per stride, in the same order as strides; empty preserves zero padding.
+    std::vector<int64_t> decoder_output_padding;
+    int decoder_input_kernel = 7;
+    int decoder_input_stride = 1;
+    int decoder_input_padding = 3;
 };
 
 struct OobleckAudioVaeRuntimeOptions {

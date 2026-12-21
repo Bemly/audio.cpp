@@ -4,11 +4,20 @@
 |---|---|---|---|
 | Apollo | `apollo` | `s2s` music restoration | [Apollo](models/apollo.md) |
 | AudioSR | `audiosr` | `s2s` audio super-resolution | [AudioSR](#audiosr) |
+| Beat This! | `beat_this` | `midi` beat and downbeat tracking | [Beat This!](models/beat_this.md) |
 | BS-RoFormer | `bs_roformer` | `sep` | [BS-RoFormer](#bs-roformer) |
 | Built-in audio utilities | `builtin_audio_utils` | `s2s` denoise/enhance/super-resolution | [Built-in audio utilities](#built-in-audio-utilities) |
+| Chatterbox | `chatterbox` | `vc` (also TTS and cloning) | [Chatterbox](tts.md#chatterbox) |
 | ControlFoley | `controlfoley` | `gen` Foley/SFX generation | [ControlFoley](#controlfoley) |
+| CosyVoice3 | `cosyvoice3` | `vc` (also TTS and cloning) | [CosyVoice3](models/cosyvoice3.md#voice-conversion) |
+| DBS | `dbs` | `sep` dialogue/music/SFX | [DBS](models/dbs.md) |
+| DeFormer | `deformer` | `sep` 12 instrument-family stems | [DeFormer](models/deformer.md) |
+| Dettato (experimental) | `dettato` | `midi` multi-instrument audio transcription | [Dettato](models/dettato.md) |
+| DialogueSidon2 | `dialogue_sidon2` | `sep` two-speaker dialogue separation and restoration | [DialogueSidon2](models/dialogue_sidon2.md) |
 | GTCRN | `gtcrn`, `gtcrn_dns3`, `gtcrn_vctk`, `gtcrn_streaming` | framework denoise utility API | [GTCRN](#gtcrn) |
+| Haru | `haru` | `s2s` full-duplex conversation | [Haru](community_models/haru.md) |
 | HTDemucs | `htdemucs` | `sep` | [HTDemucs](#htdemucs) |
+| HTDemucs 6-stem | `htdemucs_6stems` | `sep` | [HTDemucs 6-stem](#htdemucs-6-stem) |
 | LFM2.5-Audio | `lfm2_audio` | `s2s` spoken chat (also `asr`, `tts`) | [LFM2.5-Audio](models/lfm2_audio.md) |
 | LFM3-Audio | `lfm3_audio` | `s2s` spoken chat (also `asr`, `tts`) | [LFM3-Audio](models/lfm3_audio.md) |
 | MeanVC2 | `meanvc2` | `vc` | [MeanVC2](#meanvc2) |
@@ -17,15 +26,17 @@
 | MioCodec | `miocodec` | `vc`, `s2s` | [MioCodec](#miocodec) |
 | MossFormer2 | `mossformer2` | `sep` speech separation, `s2s` enhancement/super-resolution | [MossFormer2](models/mossformer2.md) |
 | MuScriptor | `muscriptor` | audio to MIDI/events | [MuScriptor](#muscriptor) |
+| Overtone | `overtone` | `s2s` stereo bandwidth extension | [Overtone](models/overtone.md) |
 | PersonaPlex | `personaplex` | `s2s` | [PersonaPlex](#personaplex) |
 | Real-time RE-USE | `realtime_reuse` | Offline / streaming `s2s` speech restoration | [Real-time RE-USE](models/realtime_reuse.md) |
 | RE-USE | `reuse` | `s2s` speech restoration | [RE-USE](models/reuse.md) |
+| ROSVOT | `rosvot` | `midi` singing-note transcription | [ROSVOT](models/rosvot.md) |
 | RVC | `rvc` | `vc` | [RVC](#rvc) |
 | SAM Audio | `sam_audio` | `s2s` prompt-conditioned separation | [SAM Audio](models/sam_audio.md) |
 | Seed-VC | `seed_vc` | `vc`, `svc` | [Seed-VC](#seed-vc) |
 | SheetSage2 | `sheetsage2` | `midi` audio to ABC score | [SheetSage2](#sheetsage2) |
 | Sidon | `sidon` | `s2s` single-speaker speech restoration | [Sidon](models/sidon.md) |
-| Smart Turn v3.2 | `smart_turn` | `turn` completion detection | [Smart Turn](models/smart_turn.md) |
+| SoulX-Singer SVC | `soulx_singer` | `svc` singing voice conversion | [SoulX-Singer](models/soulx_singer.md) |
 | TF-GridNet | `tf_gridnet` | `sep` | [TF-GridNet](models/tf_gridnet.md) |
 | Tone Color VC | `tone_color_vc` | `vc` | [Tone Color VC](models/tone_color_vc.md) |
 | UniverSR | `universr` | `s2s` audio/speech super-resolution | [UniverSR](models/universr.md) |
@@ -76,7 +87,7 @@ RoFormer loader remains unchanged.
 | Task | `sep` |
 | Modes | `offline` |
 | Input | 44.1 kHz mono or stereo WAV through `--audio` |
-| Output | `vocals.wav` and derived `instrumental.wav` under `--out-dir` |
+| Output | Checkpoint-defined stems under `--out-dir`; single-vocal packages return `vocals.wav` and derived `instrumental.wav` |
 | Weight types | `native`, `f32`, `f16`, `bf16`, `q8_0` |
 
 Standalone GGUF:
@@ -110,10 +121,28 @@ The conversion helper preserves the checkpoint's fused QKV weights, explicit
 `freqs_per_bands` layout, global final RMSNorm, and mask-estimator depth:
 
 ```bash
-python tests/bs_roformer/convert_reference_ckpt.py \
+python tools/gguf/bs_roformer_weights_prepare.py \
   --ckpt model_bs_roformer.ckpt \
   --config-path model_bs_roformer.yaml \
   --output-dir models/BS-RoFormer
+```
+
+Multi-stem BS-RoFormer checkpoints such as BS-RoFormer-SW use the same
+runtime. The converter preserves the training configuration's ordered stem
+names, and inference returns one learned output per stem. For SW these are
+`bass`, `drums`, `other`, `vocals`, `guitar`, and `piano`. The backbone is shared
+across the mask heads; it is not run separately for each stem. Existing
+single-vocal packages still return `vocals` and the derived `instrumental`.
+
+Prepare a multi-stem checkpoint with the same command above and its matching
+YAML. Package the prepared directory as a standalone GGUF:
+
+```bash
+audiocpp_gguf --input weights=models/BS-RoFormer/model.safetensors \
+  --root models/BS-RoFormer --family bs_roformer --type f16 \
+  --output bs-roformer-sw-f16.gguf --log
+audiocpp_cli --task sep --model bs-roformer-sw-f16.gguf --backend cuda \
+  --audio song_44k.wav --out-dir stems --log
 ```
 
 ## Built-in Audio Utilities
@@ -264,7 +293,7 @@ curl -fL \
   https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th \
   -o models/htdemucs_6stems_source/5c90dfd2-34c22ccb.th
 
-python tests/demucs/convert_reference_ckpt.py \
+python tools/gguf/demucs_weights_prepare.py \
   --name htdemucs_6s \
   --repo models/htdemucs_6stems_source \
   --output-dir models/htdemucs_6stems_source
@@ -344,6 +373,12 @@ Mel-Band RoFormer is wired as a vocal/source-separation model. The CLI uses the 
 | Input | 44.1 kHz music mixture WAV through `--audio` |
 | Output | Named separated artifacts under `--out-dir` |
 | Notes | Uses the package overlap count by default; `mel_band_roformer.num_overlap` can lower the overlap for faster inference with a quality tradeoff. CUDA and Vulkan use F32-accumulating Flash Attention; CPU and other backends use the explicit attention path |
+
+Multi-stem Mel-Band checkpoints use the same per-stem mask and reconstruction
+path as BS-RoFormer. Their prepared configuration must contain `num_stems`
+ordered `instruments` names. Use the Mel-Band preparation script with the
+checkpoint's matching architecture configuration; changing the stem count of
+an existing single-stem package does not create additional learned heads.
 
 ```bash
 audiocpp_cli --task sep --family mel_band_roformer --model models/mel-roformer-mlx --backend cuda --audio song_44k.wav --out-dir stems

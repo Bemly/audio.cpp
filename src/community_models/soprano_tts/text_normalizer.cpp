@@ -1,3 +1,5 @@
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/community_models/soprano_tts/text_normalizer.h"
 
 #include "engine/framework/text/text_normalization.h"
@@ -47,37 +49,6 @@ std::string regex_replace_literal(
         [&replacement](const std::smatch &) { return replacement; });
 }
 
-size_t decode_utf8(const std::string & text, size_t pos, uint32_t & out) {
-    const auto byte = [&](size_t offset) -> uint32_t {
-        return static_cast<unsigned char>(text[pos + offset]);
-    };
-    const unsigned char lead = static_cast<unsigned char>(text[pos]);
-    if (lead < 0x80U) {
-        out = lead;
-        return 1;
-    }
-    if ((lead & 0xE0U) == 0xC0U && pos + 1 < text.size() &&
-        (byte(1) & 0xC0U) == 0x80U) {
-        out = ((lead & 0x1FU) << 6U) | (byte(1) & 0x3FU);
-        return 2;
-    }
-    if ((lead & 0xF0U) == 0xE0U && pos + 2 < text.size() &&
-        (byte(1) & 0xC0U) == 0x80U && (byte(2) & 0xC0U) == 0x80U) {
-        out = ((lead & 0x0FU) << 12U) | ((byte(1) & 0x3FU) << 6U) |
-              (byte(2) & 0x3FU);
-        return 3;
-    }
-    if ((lead & 0xF8U) == 0xF0U && pos + 3 < text.size() &&
-        (byte(1) & 0xC0U) == 0x80U && (byte(2) & 0xC0U) == 0x80U &&
-        (byte(3) & 0xC0U) == 0x80U) {
-        out = ((lead & 0x07U) << 18U) | ((byte(1) & 0x3FU) << 12U) |
-              ((byte(2) & 0x3FU) << 6U) | (byte(3) & 0x3FU);
-        return 4;
-    }
-    out = 0xFFFDU;
-    return 1;
-}
-
 // ---------------------------------------------------------------------------
 // Stage 2: convert_to_ascii (reference: unidecode(text)).
 // ---------------------------------------------------------------------------
@@ -85,13 +56,11 @@ size_t decode_utf8(const std::string & text, size_t pos, uint32_t & out) {
 #include "soprano_unidecode_table.inc"
 
 std::string convert_to_ascii(const std::string & text) {
+    if (std::all_of(text.begin(), text.end(), [](unsigned char ch) { return ch < 128; })) return text;
     const auto table_end = std::end(kUnidecodeTable);
     std::string out;
     out.reserve(text.size());
-    for (size_t pos = 0; pos < text.size();) {
-        uint32_t codepoint = 0;
-        const size_t width = decode_utf8(text, pos, codepoint);
-        pos += width;
+    for (const auto codepoint : text::utf8_to_utf32(text)) {
         if (codepoint < 0x80U) {
             out.push_back(static_cast<char>(codepoint));
             continue;
@@ -230,17 +199,9 @@ std::string normalize_newlines(const std::string & text) {
     for (;;) {
         const size_t end = text.find('\n', start);
         const size_t stop = end == std::string::npos ? text.size() : end;
-        std::string line = text.substr(start, stop - start);
-        size_t begin = 0;
-        while (begin < line.size() &&
-               std::isspace(static_cast<unsigned char>(line[begin])) != 0) {
-            ++begin;
-        }
-        while (!line.empty() &&
-               std::isspace(static_cast<unsigned char>(line.back())) != 0) {
-            line.pop_back();
-        }
-        line = line.substr(begin);
+        namespace prep = engine::text::normalization;
+        auto line = prep::prepare_text(std::string_view(text).substr(start, stop - start),
+                                       {prep::UnicodeForm::Preserve, prep::Whitespace::Trim});
         if (!line.empty()) {
             if (line.back() != '.' && line.back() != '!' && line.back() != '?') {
                 line.push_back('.');
@@ -338,7 +299,7 @@ std::string expand_dollars(const std::string & amount) {
     const auto digits_only = [](const std::string & value) {
         std::string digits;
         for (const char ch : value) {
-            if (ch >= '0' && ch <= '9') {
+            if (text::is_ascii_digit(ch)) {
                 digits.push_back(ch);
             }
         }
@@ -460,7 +421,7 @@ std::string normalize_numbers(const std::string & text) {
     out = regex_expand_all(std::move(out), phone_number_re, [](const std::smatch & m) {
         std::string digits;
         for (const char ch : m[1].str()) {
-            if (ch >= '0' && ch <= '9') {
+            if (text::is_ascii_digit(ch)) {
                 digits.push_back(ch);
             }
         }
@@ -764,8 +725,7 @@ constexpr char kEllipsisPlaceholder = '\x01';
 bool is_allowed_character(char ch) {
     const auto c = static_cast<unsigned char>(ch);
     return c == ' ' ||
-        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') ||
+        text::is_ascii_alnum(c) ||
         c == '!' || c == '$' || c == '%' || c == '&' || c == '\'' ||
         c == '*' || c == ',' || c == '-' || c == '.' || c == '?';
 }
@@ -781,27 +741,7 @@ std::string remove_unknown_characters(const std::string & text) {
     return out;
 }
 
-// `collapse_whitespace()`: collapse whitespace runs to one space, trim the
-// ends, and drop a space directly before sentence punctuation
-// ("word ." -> "word.").
-std::string collapse_whitespace(const std::string & text) {
-    std::string collapsed;
-    collapsed.reserve(text.size());
-    bool prev_space = false;
-    for (const char ch : text) {
-        if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
-            if (!prev_space && !collapsed.empty()) {
-                collapsed.push_back(' ');
-            }
-            prev_space = true;
-        } else {
-            collapsed.push_back(ch);
-            prev_space = false;
-        }
-    }
-    while (!collapsed.empty() && collapsed.back() == ' ') {
-        collapsed.pop_back();
-    }
+std::string remove_spaces_before_punctuation(const std::string & collapsed) {
     std::string out;
     out.reserve(collapsed.size());
     for (size_t i = 0; i < collapsed.size(); ++i) {
@@ -947,11 +887,10 @@ std::string clean_soprano_text(const std::string & text) {
     out = expand_abbreviations(std::move(out));
     out = normalize_mixedcase(std::move(out));
     out = expand_special_characters(std::move(out));
-    for (char & ch : out) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    out = remove_unknown_characters(std::move(out));
-    out = collapse_whitespace(std::move(out));
+    namespace prep = engine::text::normalization;
+    out = prep::prepare_text(remove_unknown_characters(out),
+                             {prep::UnicodeForm::Preserve, prep::Whitespace::Collapse, prep::LetterCase::Lower});
+    out = remove_spaces_before_punctuation(out);
     out = dedup_punctuation(std::move(out));
     out = collapse_triple_letters(std::move(out));
     return out;

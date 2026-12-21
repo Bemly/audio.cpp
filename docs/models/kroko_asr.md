@@ -36,7 +36,9 @@ to flush final punctuation and tokens.
 
 Word starts come from the RNN-T encoder frame where the first token of the word
 is emitted. One encoder frame is 40 ms (`160` filterbank-hop samples times
-subsampling factor `4`). `--words-out` writes audio.cpp sample spans.
+subsampling factor `4`). `--words-out` writes audio.cpp sample spans. Word and
+endpoint segment spans count samples of the input audio at its own rate, as
+with other ASR families, although decoding runs at 16 kHz.
 
 ## Source packages and conversion
 
@@ -67,7 +69,7 @@ Use `--variant <directory-name>` to override the inferred target directory.
 The converter can also be called directly:
 
 ```powershell
-python .\tools\community_models\convert_kroko_onnx.py `
+python .\tools\gguf\kroko_asr\kroko_asr_onnx_extract.py `
   .\models\Kroko-ASR\Kroko-SV-Community-64-L-Streaming-001.data `
   .\models\Kroko-ASR\Kroko-SV-Community-64-L-Native `
   --overwrite
@@ -105,7 +107,7 @@ Convert the directory containing `encoder.onnx`, `decoder.onnx`, `joiner.onnx`
 and `tokens.txt` to a standalone GGUF:
 
 ```bash
-python tools/community_models/convert_kroko_offline_gguf.py \
+python tools/gguf/kroko_asr/kroko_asr_offline_convert.py \
   /path/to/Kroko-ASR-XL-EN-Offline \
   /path/to/kroko-asr-xl-en-offline-f16.gguf --type f16
 

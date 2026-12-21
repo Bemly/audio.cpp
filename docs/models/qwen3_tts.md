@@ -39,10 +39,17 @@ audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-1.7B-Ba
 
 Qwen3 CustomVoice uses speaker ids packaged with the model. Use `--request-option voice_id=Vivian` to select one; legacy `--speaker Vivian` remains accepted. Examples use `Vivian` and `Ryan`.
 
+CustomVoice ships in two sizes, `Qwen3-TTS-12Hz-1.7B-CustomVoice` and
+`Qwen3-TTS-12Hz-0.6B-CustomVoice`. Both package the same nine speakers
+(`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`,
+`vivian`) and accept the same options; the 0.6B checkpoint only shrinks the
+talker. The variant is read from the checkpoint `config.json`, so the commands
+below work unchanged after swapping the model directory.
+
 | Field | Value |
 |---|---|
 | Family | `qwen3_tts` |
-| Model directory | `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` |
+| Model directory | `models/Qwen3-TTS-12Hz-1.7B-CustomVoice` or `models/Qwen3-TTS-12Hz-0.6B-CustomVoice` |
 | Task | `tts` |
 | Modes | `offline`, `streaming` |
 | Voice input | Built-in speaker id through `--speaker` |
@@ -51,6 +58,15 @@ Qwen3 CustomVoice uses speaker ids packaged with the model. Use `--request-optio
 
 ```bash
 audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-1.7B-CustomVoice --backend cuda --text "Hello from a custom voice." --speaker Vivian --instruct "Very happy." --out out.wav
+```
+
+The 0.6B checkpoint installs as a standalone GGUF (`qwen3_tts_0_6b_customvoice_q8_0`
+or `qwen3_tts_0_6b_customvoice_bf16`) or as the original safetensors
+(`qwen3_tts_0_6b_customvoice_safetensors`) and runs through the same command:
+
+```bash
+python3 tools/model_manager_v2.py install qwen3_tts_0_6b_customvoice_q8_0 --models-root models
+audiocpp_cli --task tts --family qwen3_tts --model models/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf --backend cuda --text "Hello from a custom voice." --speaker Ryan --out out.wav
 ```
 
 ### Common Options (use directly)
@@ -144,6 +160,7 @@ These sampling controls are shared by the Qwen3 TTS Base, VoiceDesign, and Custo
 | `subtalker_top_k` | integer | `50` | Subtalker top-k. |
 | `subtalker_top_p` | float | `1.0` | Subtalker top-p. |
 | `x_vector_only_mode` | bool | `false` | Base voice cloning using only the reference speaker embedding, without ICL reference codec prompting. |
+| `text_conditioning_mode` | `prefill` or `incremental` | `prefill` | With `x_vector_only_mode=true`: `prefill` places the whole text in the prompt; `incremental` places its first token there and feeds the rest one token per generated frame, which is the layout Python `generate_voice_clone` uses by default (`non_streaming_mode=False`). ICL prompts always interleave the text with the reference codes, and VoiceDesign and CustomVoice always prefill it; the option is rejected for them. |
 | `stream_frames_per_event` | positive integer | `12` | Codec frames per fixed event, or the maximum for growing events. Smaller values reduce chunk latency but increase decoding overhead. Ignored offline. |
 | `stream_chunk_policy` | `grow` or `fixed` | `grow` | Grow from one frame to the configured maximum, or emit fixed-size chunks. Ignored offline. |
 

@@ -1,3 +1,4 @@
+#include "test_cpu_threads.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/prepared_graph.h"
@@ -12,6 +13,9 @@
 #include "engine/framework/modules/structural_modules.h"
 #include "engine/framework/modules/weight_binding.h"
 #include "engine/framework/runtime/graph_optimizer.h"
+
+#include <ggml-alloc.h>
+#include "vulkan_q4_f32_tiles_test_util.h"
 
 #include <cmath>
 #include <cstring>
@@ -106,7 +110,7 @@ std::vector<float> project_sequence(
 }
 
 struct CpuModuleRunner {
-    engine::core::BackendConfig backend_config{engine::core::BackendType::Cpu, 0, 4};
+    engine::core::BackendConfig backend_config{engine::core::BackendType::Cpu, 0, engine::test::cpu_threads(4)};
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
     ggml_context * ggml = nullptr;
@@ -168,6 +172,164 @@ struct CpuModuleRunner {
 };
 
 using ModuleRunner = CpuModuleRunner;
+
+void test_batched_linear_projection() {
+    using namespace engine;
+    using core::TensorShape;
+    const std::vector<float> weights{2, -1, 1, 1, 0, 2};
+    const std::vector<float> bias{0.5f, -1};
+    std::vector<float> values(12 * 3);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i) - 17;
+
+    for (const auto shape : {TensorShape::from_dims({3, 4, 3}), TensorShape::from_dims({2, 3, 2, 3})}) {
+        CpuModuleRunner runner;
+        const auto input = runner.make_f32(shape);
+        const auto weight = runner.make_f32(TensorShape::from_dims({2, 3}));
+        const auto offset = runner.make_f32(TensorShape::from_dims({2}));
+        modules::LinearConfig config{3, 2, shape.rank == 4};
+        const modules::LinearWeights params{weight, offset};
+        const auto flat = modules::LinearModule(config).build(runner.ctx, input, params);
+        config.preserve_batch_dims = true;
+        const auto batched = modules::LinearModule(config).build(runner.ctx, input, params);
+        core::validate_shape(batched, shape.with_last_dim(2), "batched projection");
+        // Output shape alone cannot distinguish a batched matmul from a reshaped flat one.
+        for (const auto & output : {flat, batched}) {
+            const auto * op = output.tensor;
+            while (op->op == GGML_OP_RESHAPE || op->op == GGML_OP_ADD) op = op->src[0];
+            require(op->op == GGML_OP_MUL_MAT, "expected a projection");
+            if (output.tensor == flat.tensor) {
+                require(op->ne[1] == 12, "default projection flattens rows");
+            } else {
+                require(op->ne[1] == input.tensor->ne[1] && op->ne[2] == input.tensor->ne[2] &&
+                    op->ne[3] == input.tensor->ne[3], "batched projection preserves leading dimensions");
+            }
+        }
+        runner.allocate_tensors();
+        core::write_tensor_f32(input, values);
+        core::write_tensor_f32(weight, weights);
+        core::write_tensor_f32(offset, bias);
+        auto expected = project_sequence(values, 12, 3, weights, 2);
+        if (config.use_bias)
+            for (size_t i = 0; i < expected.size(); ++i) expected[i] += bias[i % 2];
+        require_allclose(runner.run_f32(flat), expected, 0, "flat projection");
+        require_allclose(runner.run_f32(batched), expected, 0, "batched projection");
+    }
+}
+
+void test_factorized_linear_projection() {
+    using engine::core::TensorShape;
+    using engine::core::write_tensor_f32;
+    CpuModuleRunner runner;
+    const auto input = runner.make_f32(TensorShape::from_dims({1, 2, 3}));
+    const auto first = runner.make_f32(TensorShape::from_dims({2, 3}));
+    const auto last = runner.make_f32(TensorShape::from_dims({3, 2}));
+    const auto bias = runner.make_f32(TensorShape::from_dims({3}));
+    const auto output = engine::modules::LinearModule({3, 3, true})
+        .build(runner.ctx, input, {last, bias, first});
+    require(output.shape.rank == input.shape.rank && output.shape.dims == input.shape.dims, "factorized projection preserves leading dimensions");
+    runner.allocate_tensors();
+    write_tensor_f32(input, {1, 2, 3, -1, 1, 2});
+    write_tensor_f32(first, {2, -1, 1, 1, 0, 2});
+    write_tensor_f32(last, {1, 2, -1, 1, 3, -2});
+    write_tensor_f32(bias, {0.5F, -1, 2});
+    require_allclose(runner.run_f32(output), {17.5F, 3, -3, 5.5F, 3, -7}, 1e-6F,
+        "factorized projection with output bias");
+}
+
+void test_factorized_linear_cuda_f16_graph() {
+    using namespace engine;
+    using core::TensorShape;
+    CpuModuleRunner runner;
+    auto ctx = runner.ctx;
+    // Exercise CUDA graph construction on hosts without a CUDA device.
+    ctx.backend_type = core::BackendType::Cuda;
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({4, 8}));
+    const auto first = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({6, 8}));
+    const auto last = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({10, 6}));
+    const auto bias = runner.make_f32(TensorShape::from_dims({10}));
+    modules::LinearConfig config{8, 10, true};
+    config.cuda_f16_output = true;
+
+    const auto output = modules::LinearModule(config).build(ctx, input, {last, bias, first});
+    core::validate_shape(output, TensorShape::from_dims({4, 10}), "factorized FP16 output");
+    require(output.tensor->type == GGML_TYPE_F16, "factorized CUDA projection must preserve FP16 output");
+}
+
+void test_linear_vulkan_q4_0_f32_lowering_opt_in() {
+    using namespace engine;
+    using core::TensorShape;
+    require(!modules::LinearConfig{}.vulkan_q4_0_f32_activation_lowering,
+            "Vulkan Q4_0 F32 activation lowering must be opt-in");
+
+    const auto find_mul_mat = [](ggml_tensor * node) -> ggml_tensor * {
+        while (node != nullptr && node->op != GGML_OP_MUL_MAT) {
+            node = node->src[0];
+        }
+        return node;
+    };
+
+    CpuModuleRunner runner;
+    auto ctx = runner.ctx;
+    ctx.backend_type = core::BackendType::Vulkan;
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({4, 32}));
+    const auto weight = core::make_tensor(ctx, GGML_TYPE_Q4_0, TensorShape::from_dims({10, 32}));
+
+    {
+        modules::LinearConfig config{32, 10, false};
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_DEFAULT,
+                "default LinearConfig must keep default matmul lowering");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_f32_activation_lowering = true;
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_VULKAN_F32_INPUTS,
+                "vulkan_f32_activation_lowering must keep VULKAN_F32_INPUTS lowering");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        const auto out = modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        ggml_tensor * mm = find_mul_mat(out.tensor);
+        require(mm != nullptr && mm->op_params[1] == GGML_MUL_MAT_LOWERING_VULKAN_Q4_0_F32_INPUTS,
+                "vulkan_q4_0_f32_activation_lowering must set VULKAN_Q4_0_F32_INPUTS lowering");
+    }
+    const auto expect_throws = [&](modules::LinearConfig config, const char * label) {
+        bool threw = false;
+        try {
+            (void) modules::LinearModule(config).build(ctx, input, {weight, std::nullopt});
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        require(threw, label);
+    };
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_f32_activation_lowering = true;
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        expect_throws(config, "combining Vulkan F32 and Q4_0 F32 activation lowerings must throw");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        config.metal_f32_activation_lowering = true;
+        expect_throws(config, "combining Vulkan Q4_0 F32 and Metal F32 activation lowerings must throw");
+    }
+    {
+        modules::LinearConfig config{32, 10, false};
+        config.vulkan_q4_0_f32_activation_lowering = true;
+        config.cuda_nvfp4_f16_activation_lowering = true;
+        expect_throws(config, "combining Vulkan Q4_0 F32 and CUDA NVFP4 activation lowerings must throw");
+    }
+}
+
+void test_vulkan_q4_0_f32_tile_configurations() {
+    std::string error;
+    require(check_vulkan_q4_0_f32_tile_configurations(error), error);
+}
 
 std::vector<float> make_patterned_f32(size_t count, float phase, float scale) {
     std::vector<float> values(count, 0.0f);
@@ -458,6 +620,72 @@ void test_graph_optimizer_unary_broadcast_scale_matches_repeat() {
     } else {
         std::cout << "encoder_module_test: skipping cuda unary broadcast scale\n";
     }
+}
+
+void test_graph_optimizer_keeps_copies_that_back_views() {
+    // reshape(cont(x)) with x already contiguous, then strided even/odd views (rotary-style pairs). The views keep
+    // the CONT as view_src, so folding it must not leave them without storage under ggml_gallocr.
+    auto run_case = [](engine::core::BackendType backend_type,
+                       engine::runtime::GraphOptimizationBackend optimizer_backend,
+                       const std::string & label) {
+        ModuleRunner runner;
+        set_runner_backend(runner, backend_type);
+        ggml_context * g = runner.ctx.ggml;
+
+        auto input = runner.make_f32(engine::core::TensorShape::from_dims({3, 8}));
+        ggml_set_input(input.tensor);
+        ggml_tensor * x = ggml_scale(g, input.tensor, 1.0f);
+        ggml_tensor * pairs = ggml_reshape_3d(g, ggml_cont(g, x), 2, 4, 3);
+        ggml_tensor * even = ggml_view_3d(g, pairs, 1, 4, 3, pairs->nb[1], pairs->nb[2], 0);
+        ggml_tensor * odd = ggml_view_3d(g, pairs, 1, 4, 3, pairs->nb[1], pairs->nb[2], ggml_element_size(pairs));
+        ggml_tensor * output = ggml_mul(g, even, odd);
+        ggml_set_output(output);
+
+        ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+        ggml_build_forward_expand(graph, output);
+        auto options = engine::runtime::graph_optimization_options_for_backend(optimizer_backend, true);
+        // Runtimes that allocate with ggml_gallocr keep views in the schedule.
+        options.elide_metadata_only_ops = false;
+        engine::runtime::optimize_graph(*graph, options);
+
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(runner.backend)), ggml_gallocr_free);
+        require(ggml_gallocr_alloc_graph(allocator.get(), graph), "allocate view-of-copy graph on " + label);
+        for (const ggml_tensor * view : {pairs, even, odd}) {
+            require(view->view_src->buffer != nullptr && view->data != nullptr,
+                    "graph optimizer left a view of a folded copy without storage on " + label);
+        }
+
+        const std::vector<float> values = make_patterned_f32(24, 0.3f, 1.0f);
+        engine::core::write_tensor_f32(input, values);
+        ggml_backend_graph_compute(runner.backend, graph);
+
+        std::vector<float> expected(12);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = values[2 * i] * values[2 * i + 1];
+        }
+        std::vector<float> actual;
+        engine::core::read_tensor_f32_into(output, actual);
+        require_allclose(actual, expected, 0.0f, "view of folded copy " + label);
+    };
+
+    run_case(engine::core::BackendType::Cpu, engine::runtime::GraphOptimizationBackend::Cpu, "cpu");
+    run_case(engine::core::BackendType::Cpu, engine::runtime::GraphOptimizationBackend::Gpu, "cpu with gpu options");
+    if (backend_is_available(engine::core::BackendType::Cuda)) {
+        run_case(engine::core::BackendType::Cuda, engine::runtime::GraphOptimizationBackend::Gpu, "cuda");
+    } else {
+        std::cout << "encoder_module_test: skipping cuda view of folded copy\n";
+    }
+
+    // A copy that no view aliases is still folded.
+    ModuleRunner runner;
+    auto input = runner.make_f32(engine::core::TensorShape::from_dims({4}));
+    ggml_tensor * x = ggml_scale(runner.ctx.ggml, input.tensor, 2.0f);
+    ggml_tensor * output = ggml_mul(runner.ctx.ggml, ggml_cont(runner.ctx.ggml, x), x);
+    ggml_cgraph * graph = ggml_new_graph_custom(runner.ggml, kTestGraphNodes, false);
+    ggml_build_forward_expand(graph, output);
+    const auto report = engine::runtime::optimize_graph(*graph, engine::runtime::GraphOptimizationBackend::Cpu, true);
+    require(report.identity_materializations_elided == 1, "graph optimizer should still fold an unaliased copy");
 }
 
 void test_relative_attention_fused_qkv_matches_split_and_cached_pos() {
@@ -1153,6 +1381,8 @@ void test_timestep_embedding_norm_opt_in() {
     auto rms = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
     config.norm = modules::TimestepEmbeddingNorm::None;
     auto plain = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
+    config.order = modules::TimestepEmbeddingOrder::SinCos;
+    auto sine_first = modules::TimestepEmbeddingModule(config).build(runner.ctx, timestep, weights);
     runner.allocate_tensors();
     const float t = 0.7f;
     const std::vector<float> freq_values{1.0f, 0.25f};
@@ -1179,6 +1409,8 @@ void test_timestep_embedding_norm_opt_in() {
         expected_rms.push_back(x[i] * alpha_values[i] / std::sqrt(mean_square + 1e-5f));
     }
     require_allclose(runner.run_f32(plain), x, 1e-6f, "unnormalized time embedding");
+    require_allclose(runner.run_f32(sine_first), {x[2], x[3], x[0], x[1]}, 1e-6f,
+        "opt-in sine-first time embedding");
     require_allclose(runner.run_f32(legacy), expected_legacy, 1e-4f, "legacy variance RMS time embedding");
     require_allclose(runner.run_f32(rms), expected_rms, 1e-5f, "opt-in plain RMS time embedding");
 }
@@ -1549,7 +1781,7 @@ void test_batched_rope_matches_independent_rows() {
 
 void test_selu_reference(engine::core::BackendType backend) {
     using namespace engine;
-    core::ExecutionContext execution({backend, 0, 8});
+    core::ExecutionContext execution({backend, 0, engine::test::cpu_threads(8)});
     core::PreparedGraph graph(execution, {"selu_test", 2u << 20, 128, 0});
     auto & ctx = graph.build_context();
     const auto input = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({8,512}));
@@ -1621,6 +1853,11 @@ int main(int argc, char ** argv) {
             std::cout << "SELU reference and backend lowering: passed\n";
             return 0;
         }
+        test_batched_linear_projection();
+        test_factorized_linear_projection();
+        test_factorized_linear_cuda_f16_graph();
+        test_linear_vulkan_q4_0_f32_lowering_opt_in();
+        test_vulkan_q4_0_f32_tile_configurations();
         test_batched_rope_matches_independent_rows();
         test_cuda_f16_lowerings_default_off();
         test_mul_optional_broadcasting();
@@ -1642,6 +1879,7 @@ int main(int argc, char ** argv) {
         test_graph_optimizer_elides_metadata_nodes_without_changing_output();
         test_graph_optimizer_two_sided_broadcast_binary_matches_repeat();
         test_graph_optimizer_unary_broadcast_scale_matches_repeat();
+        test_graph_optimizer_keeps_copies_that_back_views();
         test_relative_attention_fused_qkv_matches_split_and_cached_pos();
         test_legacy_relative_position_layout();
         test_relative_attention_specialized_flash_matches_reference_on_realistic_shapes();

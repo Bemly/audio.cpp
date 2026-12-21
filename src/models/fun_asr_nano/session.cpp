@@ -1,9 +1,11 @@
 #include "engine/models/fun_asr_nano/session.h"
+#include "engine/framework/text/codepoints.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/io/text.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 
 #include <algorithm>
@@ -133,23 +135,13 @@ int64_t audio_frame_count(const runtime::AudioBuffer &audio) {
                               static_cast<size_t>(audio.channels));
 }
 
-bool ascii_word_boundary(const std::string &text, bool front) {
-  if (text.empty()) {
-    return false;
-  }
-  const unsigned char value =
-      static_cast<unsigned char>(front ? text.front() : text.back());
-  return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
-         (value >= 'a' && value <= 'z');
-}
-
 void append_chunk_text(std::string &merged, std::string chunk) {
   chunk = engine::io::trim_ascii_whitespace(std::move(chunk));
   if (chunk.empty()) {
     return;
   }
-  if (!merged.empty() && ascii_word_boundary(merged, false) &&
-      ascii_word_boundary(chunk, true)) {
+  if (!merged.empty() && text::is_ascii_alnum(merged.back()) &&
+      text::is_ascii_alnum(chunk.front())) {
     merged.push_back(' ');
   }
   merged += chunk;
@@ -163,7 +155,7 @@ void validate_request_options(
         key != "audio_chunk_mode" && key != "audio_chunk_duration_sec" && key != "audio_chunk_seconds" &&
         key != "audio_chunk_duration_seconds" &&
         key != "audio_chunk_duration") {
-      throw std::runtime_error("unknown Fun-ASR-Nano request option: " + key);
+      throw runtime::InvalidRequestError("unknown Fun-ASR-Nano request option: " + key);
     }
   }
 }
@@ -300,7 +292,7 @@ FunAsrNanoSession::make_request(const runtime::TaskRequest &request) const {
   if (const auto value =
           runtime::parse_int_option(request.options, {"max_tokens"})) {
     if (*value <= 0) {
-      throw std::runtime_error("Fun-ASR-Nano max_tokens must be positive");
+      throw runtime::InvalidRequestError("Fun-ASR-Nano max_tokens must be positive");
     }
     out.generation.max_new_tokens = *value;
   }
@@ -318,7 +310,7 @@ FunAsrNanoSession::audio_chunk_plan(const runtime::TaskRequest &request) const {
   }
   if (mode == engine::audio::AudioChunkMode::Vad ||
       mode == engine::audio::AudioChunkMode::QuietEnergy) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Fun-ASR-Nano supports audio_chunk_mode=auto, fixed, or none");
   }
 
@@ -328,18 +320,18 @@ FunAsrNanoSession::audio_chunk_plan(const runtime::TaskRequest &request) const {
       engine::audio::parse_audio_chunk_seconds_override(request.options)
           .value_or(kDefaultChunkSeconds);
   if (!std::isfinite(seconds) || !(seconds > 0.0F)) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Fun-ASR-Nano audio_chunk_duration_sec must be positive");
   }
   const double sample_count =
       static_cast<double>(seconds) * static_cast<double>(audio.sample_rate);
   if (sample_count >=
       static_cast<double>(std::numeric_limits<int64_t>::max())) {
-    throw std::runtime_error("Fun-ASR-Nano audio_chunk_duration_sec is too large");
+    throw runtime::InvalidRequestError("Fun-ASR-Nano audio_chunk_duration_sec is too large");
   }
   const int64_t samples = static_cast<int64_t>(std::llround(sample_count));
   if (samples <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Fun-ASR-Nano audio_chunk_duration_sec produced an empty chunk");
   }
   const auto chunks = engine::audio::plan_audio_chunks(

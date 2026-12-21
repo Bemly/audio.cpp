@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -14,6 +15,8 @@
 #include <iostream>
 #include <istream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -77,8 +80,12 @@ const char * status_text(int status) noexcept {
         return "Not Found";
     case 405:
         return "Method Not Allowed";
+    case 408:
+        return "Request Timeout";
     case 413:
         return "Payload Too Large";
+    case 431:
+        return "Request Header Fields Too Large";
     case 500:
         return "Internal Server Error";
     case 503:
@@ -145,7 +152,7 @@ private:
     SocketHandle socket_ = kInvalidSocket;
 };
 
-void send_all(SocketHandle socket, const std::string & data) {
+void send_all(SocketHandle socket, std::string_view data) {
     size_t offset = 0;
     while (offset < data.size()) {
         const auto remaining = data.size() - offset;
@@ -155,8 +162,19 @@ void send_all(SocketHandle socket, const std::string & data) {
             data.data() + offset,
             static_cast<int>(std::min<size_t>(remaining, std::numeric_limits<int>::max())),
             0);
+        if (written < 0 && WSAGetLastError() == WSAEINTR) {
+            continue;
+        }
 #else
-        const ssize_t written = send(socket, data.data() + offset, remaining, 0);
+#ifdef MSG_NOSIGNAL
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
+        const ssize_t written = send(socket, data.data() + offset, remaining, kSendFlags);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
 #endif
         if (written <= 0) {
             throw std::runtime_error("socket send failed");
@@ -184,6 +202,7 @@ void set_send_timeout(SocketHandle socket, int timeout_ms) {
 // well as the encoding keeps every other endpoint's request handling bit-for-bit
 // unchanged, instead of silently altering how any chunked request is read.
 constexpr std::string_view kLiveTranscriptionPath = "/v1/audio/transcriptions/live";
+constexpr std::string_view kLiveTranscriptionDetailsPath = "/v1/audio/transcriptions/live/details";
 constexpr std::string_view kLiveSpeechPath = "/v1/audio/speech/live";
 
 // True only when the header names exactly one transfer-coding and that coding is
@@ -212,7 +231,8 @@ bool is_chunked_only(std::string_view value) {
 }
 
 bool wants_incremental_body(const HttpRequest & request) {
-    if (request.path != kLiveTranscriptionPath && request.path != kLiveSpeechPath) {
+    if (request.path != kLiveTranscriptionPath && request.path != kLiveTranscriptionDetailsPath &&
+        request.path != kLiveSpeechPath) {
         return false;
     }
     const auto it = request.headers.find("transfer-encoding");
@@ -234,6 +254,12 @@ bool wants_incremental_body(const HttpRequest & request) {
 // stalls, never stops, or names an enormous chunk therefore cannot pin the model
 // indefinitely or exhaust the host. The values come from `LiveIngestLimits`
 // (app/server/http.h), which the handler resolves per request.
+struct HttpClientError final : std::runtime_error {
+    int status;
+    HttpClientError(int code, const std::string & message)
+        : std::runtime_error(message), status(code) {}
+};
+
 class ChunkedSocketStreambuf final : public std::streambuf {
 public:
     ChunkedSocketStreambuf(SocketHandle socket, std::string prefetched, LiveIngestLimits limits)
@@ -301,7 +327,7 @@ private:
 
     void require_within_body_cap() const {
         if (limits_.max_body_bytes > 0 && received_bytes_ > limits_.max_body_bytes) {
-            throw std::runtime_error("live request body exceeded its maximum size");
+            throw HttpClientError(413, "live request body exceeded its maximum size");
         }
     }
 
@@ -318,7 +344,7 @@ private:
                                  std::chrono::steady_clock::now() - started_)
                                  .count();
         if (elapsed >= limits_.total_timeout_ms) {
-            throw std::runtime_error("live request body exceeded its total deadline");
+            throw HttpClientError(408, "live request body exceeded its total deadline");
         }
     }
 
@@ -332,7 +358,7 @@ private:
             // end because that expired rather than because the peer went quiet. Report
             // which one it was instead of always blaming the idle timeout.
             require_within_deadline();
-            throw std::runtime_error("live request body stalled: no data within the idle timeout");
+            throw HttpClientError(408, "live request body stalled: no data within the idle timeout");
         }
         std::array<char, 8192> buffer{};
 #ifdef _WIN32
@@ -372,14 +398,14 @@ private:
                 // the line well past the cap, which would otherwise be accepted and
                 // make the stated bound roughly double what it claims.
                 if (eol - pending_pos_ > kMaxLineBytes) {
-                    throw std::runtime_error("chunked request body: oversized chunk header");
+                    throw HttpClientError(400, "chunked request body: oversized chunk header");
                 }
                 line = pending_.substr(pending_pos_, eol - pending_pos_);
                 pending_pos_ = eol + 2;
                 return true;
             }
             if (pending_.size() - pending_pos_ > kMaxLineBytes) {
-                throw std::runtime_error("chunked request body: oversized chunk header");
+                throw HttpClientError(400, "chunked request body: oversized chunk header");
             }
             if (!receive_more()) {
                 return false;
@@ -411,7 +437,7 @@ private:
         // "ffffffffffffffff" would otherwise yield SIZE_MAX, whose `size + 2` wraps to
         // 1 and slips past the availability check into invalid iterator arithmetic.
         if (header.empty()) {
-            throw std::runtime_error("chunked request body: empty chunk size");
+            throw HttpClientError(400, "chunked request body: empty chunk size");
         }
         // Unlike the other bounds, a per-chunk cap cannot be disabled: the chunk is
         // materialized in memory, so "unbounded" is not implementable. 0 falls back
@@ -428,7 +454,8 @@ private:
             } else if (digit >= 'A' && digit <= 'F') {
                 value = digit - 'A' + 10;
             } else {
-                throw std::runtime_error(
+                throw HttpClientError(
+                    400,
                     "chunked request body: invalid chunk size \"" + header + "\"");
             }
             // Checked in two steps, each on operands already known to be in range.
@@ -437,12 +464,12 @@ private:
             // quotient and is accepted — which is the same class of bug this
             // hand-rolled parse exists to prevent.
             if (size > chunk_cap / 16) {
-                throw std::runtime_error("chunked request body: chunk size exceeds the maximum");
+                throw HttpClientError(413, "chunked request body: chunk size exceeds the maximum");
             }
             size *= 16;
             // size <= (cap / 16) * 16 <= cap here, so the subtraction cannot wrap.
             if (static_cast<size_t>(value) > chunk_cap - size) {
-                throw std::runtime_error("chunked request body: chunk size exceeds the maximum");
+                throw HttpClientError(413, "chunked request body: chunk size exceeds the maximum");
             }
             size += static_cast<size_t>(value);
         }
@@ -463,7 +490,7 @@ private:
                 }
                 trailer_bytes += trailer.size();
                 if (trailer_bytes > 8192) {
-                    throw std::runtime_error("chunked request body: trailer section too large");
+                    throw HttpClientError(400, "chunked request body: trailer section too large");
                 }
             }
             return false;
@@ -474,7 +501,7 @@ private:
         // The two bytes after chunk data must be CRLF; accepting anything else lets a
         // desynchronised sender's payload be silently reinterpreted as framing.
         if (pending_.compare(pending_pos_ + size, 2, "\r\n") != 0) {
-            throw std::runtime_error("chunked request body: chunk data not terminated by CRLF");
+            throw HttpClientError(400, "chunked request body: chunk data not terminated by CRLF");
         }
         // Dropped before the assign, which may reallocate and free what the get area
         // still points at. publish_window() can throw on the deadline before it calls
@@ -536,16 +563,23 @@ HttpRequest read_http_request(
     while (header_end == std::string::npos) {
 #ifdef _WIN32
         const int received = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (received < 0 && WSAGetLastError() == WSAEINTR) {
+            continue;
+        }
 #else
         const ssize_t received = recv(socket, buffer.data(), buffer.size(), 0);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
 #endif
         if (received <= 0) {
             throw std::runtime_error("socket receive failed before HTTP headers");
         }
+        const size_t search_from = data.size() >= 3 ? data.size() - 3 : 0;
         data.append(buffer.data(), static_cast<size_t>(received));
-        header_end = data.find("\r\n\r\n");
+        header_end = data.find("\r\n\r\n", search_from);
         if (data.size() > 1024 * 1024 && header_end == std::string::npos) {
-            throw std::runtime_error("HTTP headers exceed 1 MiB");
+            throw HttpClientError(431, "HTTP headers exceed 1 MiB");
         }
     }
 
@@ -553,7 +587,7 @@ HttpRequest read_http_request(
     HttpRequest request;
     std::string line;
     if (!std::getline(header_stream, line)) {
-        throw std::runtime_error("empty HTTP request");
+        throw HttpClientError(400, "empty HTTP request");
     }
     if (!line.empty() && line.back() == '\r') {
         line.pop_back();
@@ -561,7 +595,7 @@ HttpRequest read_http_request(
     std::istringstream request_line(line);
     request_line >> request.method >> request.path;
     if (request.method.empty() || request.path.empty()) {
-        throw std::runtime_error("invalid HTTP request line");
+        throw HttpClientError(400, "invalid HTTP request line");
     }
     const auto query = request.path.find('?');
     if (query != std::string::npos) {
@@ -594,6 +628,14 @@ HttpRequest read_http_request(
                 slot.append(", ");
             }
             slot.append(value);
+            continue;
+        }
+        if (name == "content-length") {
+            const auto existing = request.headers.find(name);
+            if (existing != request.headers.end() && existing->second != value) {
+                throw HttpClientError(400, "conflicting Content-Length headers");
+            }
+            request.headers[name] = value;
             continue;
         }
         request.headers[name] = value;
@@ -658,14 +700,15 @@ HttpRequest read_http_request(
         const auto * last = raw.data() + raw.size();
         const auto [ptr, ec] = std::from_chars(first, last, parsed);
         if (ec != std::errc{} || ptr != last) {
-            throw std::runtime_error("invalid Content-Length header");
+            throw HttpClientError(400, "invalid Content-Length header");
         }
         if (parsed > max_request_body_bytes) {
-            throw std::runtime_error(
+            throw HttpClientError(
+                413,
                 "request body exceeds the maximum of " + std::to_string(max_request_body_bytes) + " bytes");
         }
         if (parsed > std::numeric_limits<size_t>::max()) {
-            throw std::runtime_error("request body exceeds the maximum addressable size");
+            throw HttpClientError(413, "request body exceeds the maximum addressable size");
         }
         content_length = static_cast<size_t>(parsed);
     }
@@ -673,8 +716,14 @@ HttpRequest read_http_request(
     while (request.body.size() < content_length) {
 #ifdef _WIN32
         const int received = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (received < 0 && WSAGetLastError() == WSAEINTR) {
+            continue;
+        }
 #else
         const ssize_t received = recv(socket, buffer.data(), buffer.size(), 0);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
 #endif
         if (received <= 0) {
             throw std::runtime_error("socket receive failed while reading HTTP body");
@@ -692,7 +741,7 @@ HttpRequest read_http_request(
     return request;
 }
 
-std::string serialize_response(const HttpResponse & response) {
+std::string serialize_response_headers(const HttpResponse & response) {
     std::ostringstream out;
     out << "HTTP/1.1 " << response.status << " " << status_text(response.status) << "\r\n"
         << "Content-Type: " << response.content_type << "\r\n"
@@ -702,9 +751,14 @@ std::string serialize_response(const HttpResponse & response) {
         out << key << ": " << value << "\r\n";
     }
     out << "\r\n";
-    std::string header = out.str();
-    header += response.body;
-    return header;
+    return out.str();
+}
+
+void send_response(SocketHandle socket, const HttpResponse & response) {
+    send_all(socket, serialize_response_headers(response));
+    if (!response.body.empty()) {
+        send_all(socket, response.body);
+    }
 }
 
 std::string serialize_stream_headers(const HttpResponse & response) {
@@ -730,10 +784,15 @@ public:
         if (data.empty()) {
             return;
         }
-        std::ostringstream header;
-        header << std::hex << data.size() << "\r\n";
-        send_all(socket_, header.str());
-        send_all(socket_, std::string(data));
+        char header[32];
+        const auto [ptr, ec] = std::to_chars(header, header + sizeof(header) - 2, data.size(), 16);
+        if (ec != std::errc{}) {
+            throw std::runtime_error("failed to format HTTP chunk header");
+        }
+        ptr[0] = '\r';
+        ptr[1] = '\n';
+        send_all(socket_, std::string_view(header, static_cast<size_t>((ptr + 2) - header)));
+        send_all(socket_, data);
         send_all(socket_, "\r\n");
     }
 
@@ -771,8 +830,7 @@ UniqueSocket bind_listen_socket(const std::string & host, int port) {
     return socket_handle;
 }
 
-void handle_client(SocketHandle client, IHttpHandler & handler, uint64_t max_request_body_bytes) {
-    UniqueSocket socket(client);
+void handle_client(const UniqueSocket & socket, IHttpHandler & handler, uint64_t max_request_body_bytes) {
     try {
         std::string leftover;
         auto request = read_http_request(socket.get(), max_request_body_bytes, leftover);
@@ -820,19 +878,91 @@ void handle_client(SocketHandle client, IHttpHandler & handler, uint64_t max_req
             }
             writer.finish();
         } else {
-            send_all(socket.get(), serialize_response(response));
+            send_response(socket.get(), response);
+        }
+    } catch (const HttpClientError & ex) {
+        if (engine::debug::log_enabled()) {
+            engine::debug::log_message(
+                "[SERVER_HTTP_DEBUG] http.client_error status=" + std::to_string(ex.status) + " " + ex.what());
+        }
+        try {
+            send_response(socket.get(), error_response(ex.status, ex.what(), "invalid_request_error"));
+        } catch (const std::exception & send_error) {
+            std::cerr << "audiocpp_server failed to send error response: " << send_error.what() << "\n";
         }
     } catch (const std::exception & ex) {
         if (engine::debug::log_enabled()) {
             engine::debug::log_message(std::string("[SERVER_HTTP_DEBUG] http.error ") + ex.what());
         }
         try {
-            send_all(socket.get(), serialize_response(error_response(500, ex.what(), "server_error")));
+            send_response(socket.get(), error_response(500, ex.what(), "server_error"));
         } catch (const std::exception & send_error) {
             std::cerr << "audiocpp_server failed to send error response: " << send_error.what() << "\n";
         }
     }
 }
+
+class OwnedHttpWorkers {
+    struct Worker {
+        explicit Worker(UniqueSocket client) : socket(std::move(client)) {}
+        UniqueSocket socket;
+        std::mutex socket_mutex;
+        std::thread thread;
+        std::atomic<bool> done{false};
+    };
+
+public:
+    ~OwnedHttpWorkers() { drain(); }
+
+    void start(UniqueSocket socket, IHttpHandler & handler, uint64_t max_request_body_bytes) {
+        auto worker = std::make_unique<Worker>(std::move(socket));
+        auto * current = worker.get();
+        workers_.push_back(std::move(worker));
+        current->thread = std::thread([current, &handler, max_request_body_bytes] {
+            handle_client(current->socket, handler, max_request_body_bytes);
+            {
+                std::lock_guard<std::mutex> lock(current->socket_mutex);
+                current->socket = UniqueSocket{};
+            }
+            current->done.store(true, std::memory_order_release);
+        });
+    }
+
+    void reap() {
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            if ((*it)->done.load(std::memory_order_acquire)) {
+                (*it)->thread.join();
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void drain() noexcept {
+        for (auto & worker : workers_) {
+            // Shutdown wakes blocked I/O. Only the worker closes the descriptor,
+            // under this lock, so shutdown cannot target a reused descriptor.
+            std::lock_guard<std::mutex> lock(worker->socket_mutex);
+            if (worker->socket.get() != kInvalidSocket) {
+#ifdef _WIN32
+                shutdown(worker->socket.get(), SD_BOTH);
+#else
+                shutdown(worker->socket.get(), SHUT_RDWR);
+#endif
+            }
+        }
+        for (auto & worker : workers_) {
+            if (worker->thread.joinable()) {
+                worker->thread.join();
+            }
+        }
+        workers_.clear();
+    }
+
+private:
+    std::vector<std::unique_ptr<Worker>> workers_;
+};
 
 bool wait_for_client(SocketHandle socket, int timeout_ms) {
     fd_set read_set;
@@ -886,8 +1016,10 @@ void serve_http(const std::string & host, int port, IHttpHandler & handler, Shut
     }
     const SocketHandle listener = unix_listener
         ? static_cast<SocketHandle>(unix_listener->get()) : listen_socket.get();
+    OwnedHttpWorkers workers;
     while (!shutdown_requested()) {
-        if (!wait_for_client(listener, 250)) {
+        workers.reap();
+        if (!wait_for_client(listener, 250) || shutdown_requested()) {
             continue;
         }
         sockaddr_in client_addr{};
@@ -912,8 +1044,11 @@ void serve_http(const std::string & host, int port, IHttpHandler & handler, Shut
             }
             throw std::runtime_error("accept failed");
         }
-        std::thread(handle_client, client, std::ref(handler), max_request_body_bytes).detach();
+        workers.start(UniqueSocket(client), handler, max_request_body_bytes);
     }
+    unix_listener.reset();
+    listen_socket = UniqueSocket{};
+    workers.drain();
     std::cout << "audiocpp_server stopped\n";
 }
 

@@ -30,6 +30,13 @@ cmake --build build --target audiocpp
 This produces `libaudiocpp.so` / `libaudiocpp.dylib` / `audiocpp.dll` with
 `SOVERSION 0`. Nothing changes in a build that leaves the option off.
 
+On Linux, when `GGML_BLAS=ON` uses a non-system OpenBLAS installation, add the
+directory containing `libopenblas.so.0` before linking or running C API programs:
+
+```bash
+export LD_LIBRARY_PATH="/path/to/openblas/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
 ## When to use it
 
 | | best for | cost |
@@ -117,6 +124,16 @@ if ((audiocpp_abi_version() & 0xffff) < 0x0300) {
 if ((audiocpp_abi_version() & 0xffff) < 0x0400) {
     /* custom-schema result access is not available */
 }
+
+/* audiocpp_session_backend arrived in 0.6. */
+if ((audiocpp_abi_version() & 0xffff) < 0x0600) {
+    /* resolved session backend inspection is not available */
+}
+
+/* Native offline batching arrived in 0.7. */
+if ((audiocpp_abi_version() & 0xffff) < 0x0700) {
+    /* audiocpp_session_supports_batch / run_batch / run_batch_callback are not available */
+}
 ```
 
 A C caller can also just resolve the symbol and test for NULL, which is exact
@@ -177,6 +194,26 @@ takes the same spellings as `--backend`. Options map 1:1 onto `--load-option`,
 `audiocpp_model_config` map onto `--family`, `--config`, `--weight` and
 `--model-spec-override`.
 
+When creating a session with `backend = "best"`, call `audiocpp_session_backend()`
+(ABI `0.6`+) to inspect the concrete primary backend and device selected:
+
+```c
+audiocpp_backend_config best = { "best", 0, 4 };
+audiocpp_session_create(model, "tts", "offline", &best, NULL, &session);
+
+const char * resolved_backend = NULL;
+const char * device_name = NULL;
+const char * device_desc = NULL;
+int device_index = 0;
+if (audiocpp_session_backend(session, &resolved_backend, &device_index,
+                             &device_name, &device_desc) == AUDIOCPP_OK) {
+    /* resolved_backend is e.g. "cuda", "vulkan", "metal", or "cpu" */
+}
+```
+
+Individual model families may still run auxiliary stages on CPU by design even
+when the primary session backend resolves to a GPU.
+
 Beyond text and audio, a request carries everything `TaskRequest` does: a
 speaker reference (`audiocpp_request_set_voice_id` /
 `..._set_voice_audio`), style conditioning (`..._set_speaking_rate`,
@@ -235,6 +272,39 @@ values. See [option metadata](maintainers/model_specs.md#metadata-vs-runtime-loa
 This is what keeps the ABI independent of the model surface: the option maps are
 `string -> string` in the framework already, so **adding a model family never
 changes this header**.
+
+## Native offline batching
+
+Added in ABI 0.7. Offline sessions that implement `IBatchedOfflineVoiceTaskSession`
+can execute multiple requests in a single native batch:
+
+```c
+if (audiocpp_session_supports_batch(session)) {
+    const audiocpp_request * requests[2] = { req0, req1 };
+    audiocpp_result * results[2] = { NULL, NULL };
+
+    if (audiocpp_session_run_batch(session, requests, 2, results) == AUDIOCPP_OK) {
+        /* read results[0], results[1] with the normal result accessors */
+        audiocpp_result_free(results[0]);
+        audiocpp_result_free(results[1]);
+    }
+}
+```
+
+To receive each item as soon as it finishes without waiting for the entire batch,
+use `audiocpp_session_run_batch_callback()`:
+
+```c
+static void on_batch_item(size_t index, const audiocpp_result * result, void * user_data) {
+    /* result is BORROWED for this invocation only; do not free it. */
+}
+
+audiocpp_session_run_batch_callback(session, requests, 2, on_batch_item, ctx);
+```
+
+Sessions created in streaming mode or for families without native batching return
+`0` from `audiocpp_session_supports_batch()` and `AUDIOCPP_ERR_NOT_AVAILABLE`
+from both batch execution functions.
 
 ## Streaming
 
@@ -334,6 +404,13 @@ audiocpp_log_set(NULL, NULL);
 - The facade depends only on framework headers, never on `app/`, so the CLI and
   the C API stay independent of each other. The one consequence is that the
   backend-name mapping is duplicated from `app/cli/args.cpp`.
+- ASR families that chunk long audio with a VAD (`sense_asr`, `parakeet_tdt`,
+  `qwen3_asr`, `vibevoice_asr`, `moonshine_asr`, `lfm2_audio`, `lfm3_audio`)
+  default `<family>.vad_model_path` to `assets/framework/models/silero_vad`. That
+  default is looked up relative to the working directory first, then beside the
+  library and up to three directories above it. To use VAD chunking without
+  setting the option, ship `assets/framework/models/silero_vad/` beside the
+  library (or one level above its `libs/` folder).
 
 ## Test
 
@@ -384,6 +461,17 @@ ctest --test-dir build -R audiocpp_c_api --output-on-failure
 `audiocpp_c_api_parity` is the one that answers "is this actually working": the
 C API drives the same runtime the CLI does, so for identical inputs the two must
 produce identical output.
+
+The model test's alternate input defaults to eight seconds of deterministic,
+nonzero 44.1 kHz stereo samples generated in memory. Parity prepares the same
+PCM16 samples in its temporary directory and passes that WAV to independent C
+API and CLI runs; no committed alternate WAV or ffmpeg is needed. The stereo
+channels carry different signals. `parity.py --alt-audio /path/to/input.wav`
+keeps an explicit fixture override; an unreadable override fails the test.
+The C executable accepts the alternate WAV as its fourth positional argument
+(after model root, primary audio, and backend); omit it or pass `""` to generate
+samples. Use `""` when also supplying threads and `--log` in later positions.
+The primary audio default remains `assets/resources/sample_16k.wav`.
 
 Note that generative families draw noise per run — two unseeded `audiocpp_cli`
 Kokoro runs over the same text produce different audio — so the parity check

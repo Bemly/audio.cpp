@@ -34,10 +34,12 @@ Release.
 | Windows x64    | Vulkan      | `...-bin-windows-x64-vulkan.zip`    |
 | Windows x64    | CPU         | `...-bin-windows-x64-cpu.zip`       |
 | Ubuntu x64     | Vulkan/CPU  | `...-bin-ubuntu-x64-vulkan.tar.gz` / `...-cpu.tar.gz` |
-| macOS arm64/x64| Metal       | `...-bin-macos-<arch>-metal.tar.gz` |
+| macOS arm64    | Metal       | `...-bin-macos-arm64-metal.tar.gz` |
+| macOS x64      | CPU         | `...-bin-macos-x64-cpu.tar.gz`     |
 
 Notes:
 
+- macOS C API archives use the same backend suffixes as the binaries.
 - CUDA builds use `GGML_BACKEND_DL`, so CUDA kernels ship once as
   `ggml-cuda.dll`; the heavy CUDA runtime (`cudart`/`cuBLAS`/`cuBLASLt`/`cuFFT`)
   is bundled in a separate `cudart-...zip`.
@@ -51,7 +53,8 @@ Notes:
 ## When the workflow runs
 
 - **Pushing a `v*` tag** (e.g. by drafting + Publishing a Release) → builds and
-  attaches the binaries to that tag's Release.
+  attaches the binaries to that tag's Release, and triggers the Docker workflow
+  to publish `<version>-full-<backend>` images (e.g. `0.9.7-full-cuda12`).
 - **Manual run from the Actions UI** (with a version) → builds; publishes only
   if **Publish** is checked.
 - `main` pushes do **not** trigger a release.

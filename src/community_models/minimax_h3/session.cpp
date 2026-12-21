@@ -135,7 +135,7 @@ runtime::TaskResult MiniMaxH3Session::run(const runtime::TaskRequest & request) 
         artifact.meta.emplace("width", std::to_string(generated.video->width));
         artifact.meta.emplace("height", std::to_string(generated.video->height));
         artifact.meta.emplace("frames", std::to_string(generated.video->frames));
-        artifact.meta.emplace("fps", std::to_string(generated.video->fps));
+        artifact.meta.emplace("fps", std::to_string(static_cast<int64_t>(generated.video->fps)));
         result.output_artifacts.push_back(std::move(artifact));
     }
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
@@ -152,7 +152,7 @@ MiniMaxH3GenerateRequest MiniMaxH3Session::make_request(const runtime::TaskReque
     }
     out.steps = runtime::parse_int_option(request.options, {"num_inference_steps"}).value_or(assets_->config.denoise_steps);
     if (out.steps <= 0) {
-        throw std::runtime_error("MiniMax-H3 num_inference_steps must be positive");
+        throw runtime::InvalidRequestError("MiniMax-H3 num_inference_steps must be positive");
     }
     out.seed = runtime::parse_u32_option(request.options, {"seed"}).value_or(out.seed);
     out.height = runtime::parse_int_option(request.options, {"height"}).value_or(assets_->config.height);
@@ -198,7 +198,7 @@ MiniMaxH3GenerateRequest MiniMaxH3Session::make_request(const runtime::TaskReque
     const auto end_sigma = runtime::parse_float_option(request.options, {"first_block_cache_end_sigma", "minimax_h3.first_block_cache_end_sigma"});
     if (start_sigma.has_value() || end_sigma.has_value()) {
         if (!start_sigma.has_value() || !end_sigma.has_value()) {
-            throw std::runtime_error("MiniMax-H3 first-block cache sigma window requires both start and end sigma");
+            throw runtime::InvalidRequestError("MiniMax-H3 first-block cache sigma window requires both start and end sigma");
         }
         out.first_block_cache_start_sigma = *start_sigma;
         out.first_block_cache_end_sigma = *end_sigma;
@@ -226,16 +226,16 @@ MiniMaxH3GenerateRequest MiniMaxH3Session::make_request(const runtime::TaskReque
         runtime::parse_float_option(request.options, {"spectrum_ridge_lambda", "minimax_h3.spectrum_ridge_lambda"})
             .value_or(out.spectrum_ridge_lambda);
     if (out.text_layerwise_batch <= 0 || out.dit_layerwise_batch <= 0 || out.dit_mlp_chunk_tokens < 0) {
-        throw std::runtime_error("MiniMax-H3 layerwise batch values must be valid");
+        throw runtime::InvalidRequestError("MiniMax-H3 layerwise batch values must be valid");
     }
     if (out.first_block_cache_start_percent < 0.0F || out.first_block_cache_start_percent > 1.0F ||
         out.first_block_cache_end_percent < 0.0F || out.first_block_cache_end_percent > 1.0F ||
         out.first_block_cache_start_percent >= out.first_block_cache_end_percent) {
-        throw std::runtime_error("MiniMax-H3 first-block cache percent window must satisfy 0 <= start < end <= 1");
+        throw runtime::InvalidRequestError("MiniMax-H3 first-block cache percent window must satisfy 0 <= start < end <= 1");
     }
     if (out.first_block_cache_max_consecutive <= 0 || out.spectrum_warmup_steps <= 0 ||
         out.spectrum_degree < 0 || out.spectrum_history_size <= 0) {
-        throw std::runtime_error("MiniMax-H3 DiT acceleration options must be valid");
+        throw runtime::InvalidRequestError("MiniMax-H3 DiT acceleration options must be valid");
     }
     if (const auto negative = runtime::find_option(request.options, {"negative_prompt", "negative"})) {
         out.negative_prompt = *negative;
